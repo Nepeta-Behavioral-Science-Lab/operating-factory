@@ -14,11 +14,11 @@ For lesson planning, the [production capacity table](docs/120226-v03-production-
 
 ## Run a release locally
 
-Install Git and Node.js 22.12 or later with npm. From a terminal, download the v0.1.1 preview and install its pinned dependencies.
+Install Git and Node.js 22.12 or later with npm. From a terminal, download the v0.1.2 preview and install its pinned dependencies.
 
 ```sh
-git clone --branch v0.1.1 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory.git
-cd operating-factory
+git clone --branch v0.1.2 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game.git
+cd operating-factory-game
 npm ci
 ```
 
