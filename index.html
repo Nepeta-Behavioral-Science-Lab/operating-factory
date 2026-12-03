@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Factory Ops</title>
+    <link rel="stylesheet" href="/src/client/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand"><span data-i18n="title">Factory Ops</span> <span id="mode-label" class="muted"></span></div>
+      <div class="speed" id="speed-group" role="group" aria-label="Game speed">
+        <button data-speed="0" data-i18n="pause">Pause</button>
+        <button data-speed="1" class="active">1x</button>
+        <button data-speed="2">2x</button>
+        <button data-speed="4">4x</button>
+      </div>
+      <button id="btn-research" class="research-btn" aria-haspopup="dialog" aria-expanded="false" title="T"><span data-i18n="research">Research</span><span id="research-rp" class="rp-chip"></span><span id="research-badge" class="rs-badge" hidden></span></button>
+      <button id="btn-prod" class="prod-btn" aria-haspopup="dialog" aria-expanded="false" title="P"><svg class="prod-glyph" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="5" y="1" width="6" height="4" rx="1" fill="currentColor"/><rect x="0.5" y="11" width="6" height="4" rx="1" fill="currentColor"/><rect x="9.5" y="11" width="6" height="4" rx="1" fill="currentColor"/><path d="M8 5v3M3.5 11V8h9v3" fill="none" stroke="currentColor" stroke-width="1.4"/></svg><span data-i18n="prodTree">Production tree</span></button>
+      <div class="file" id="file-group">
+        <button id="btn-new" data-i18n="newGame">New game</button>
+        <button id="btn-export" data-i18n="exportSave">Export save</button>
+        <label class="button"><span data-i18n="importSave">Import save</span><input id="file-import" type="file" accept="application/json" hidden /></label>
+      </div>
+      <div class="file">
+        <button id="btn-menu" data-i18n="menu">Menu</button>
+        <button id="btn-lang">中文</button>
+      </div>
+    </header>
+    <nav class="panel-links" data-i18n-title="gameSections" aria-label="Game sections">
+      <a href="#board" data-i18n="factoryFloor">Factory</a>
+      <a href="#palette-panel" data-i18n="build">Build</a>
+      <a href="#side-panel" data-i18n="factoryInfo">Info</a>
+    </nav>
+    <main class="layout">
+      <aside class="panel" id="palette-panel">
+        <h2 data-i18n="build">Build</h2>
+        <div id="palette"></div>
+        <button id="btn-sell" class="tool sell-tool" aria-pressed="false"><span class="sell-icon" aria-hidden="true">$</span><span class="tool-name"><kbd>X</kbd><span data-i18n="sellTool">Sell tool</span></span></button>
+        <section class="controls-guide" aria-labelledby="controls-title">
+          <h2 id="controls-title" data-i18n="controls">Controls</h2>
+          <details id="gesture-guide" name="factory-controls">
+            <summary data-i18n="mouseTouch">Mouse &amp; touch</summary>
+            <ul>
+              <li data-i18n="guidePlace"></li>
+              <li data-i18n="guideBelt"></li>
+              <li data-i18n="guideInspect"></li>
+              <li data-i18n="guidePeek"></li>
+              <li data-i18n="guideDrag"></li>
+              <li data-i18n="guideScroll"></li>
+            </ul>
+          </details>
+          <details id="keyboard-guide" name="factory-controls" open>
+            <summary data-i18n="keyboardShortcuts">Keyboard shortcuts</summary>
+            <dl>
+              <div><dt><kbd>WASD</kbd><span>↑↓←→</span></dt><dd data-i18n="guidePan"></dd></div>
+              <div><dt><kbd>+</kbd> <kbd>−</kbd></dt><dd data-i18n="guideZoom"></dd></div>
+              <div><dt><kbd>0</kbd></dt><dd data-i18n="guideFit"></dd></div>
+              <div><dt><kbd>Q</kbd> <kbd>E</kbd></dt><dd data-i18n="guideTabs"></dd></div>
+              <div><dt><kbd>1–9</kbd></dt><dd data-i18n="guidePick"></dd></div>
+              <div><dt><kbd>R</kbd></dt><dd data-i18n="guideRotate"></dd></div>
+              <div><dt><kbd>X</kbd></dt><dd data-i18n="guideSell"></dd></div>
+              <div><dt><kbd>Delete</kbd></dt><dd data-i18n="guideDelete"></dd></div>
+              <div><dt><kbd>Ctrl+Z</kbd> <kbd>⌘Z</kbd></dt><dd data-i18n="guideUndo"></dd></div>
+              <div data-guide-full-game><dt><kbd>T</kbd></dt><dd data-i18n="research"></dd></div>
+              <div data-guide-full-game><dt><kbd>P</kbd></dt><dd data-i18n="prodTree"></dd></div>
+              <div><dt><kbd>Esc</kbd></dt><dd data-i18n="guideEscape"></dd></div>
+            </dl>
+          </details>
+        </section>
+      </aside>
+      <section class="stage">
+        <canvas id="board"></canvas>
+        <section id="machine-quick" class="machine-card" aria-labelledby="quick-name" hidden>
+          <div class="insp-head"><div><strong id="quick-name"></strong><div id="quick-status"></div></div>
+            <button data-act="deselect" class="card-close" data-i18n-title="close" aria-label="Close">×</button></div>
+          <div id="quick-output" hidden></div>
+          <div id="quick-actions" class="actions"></div>
+        </section>
+        <div id="sell-bar" class="sell-bar" role="status" hidden></div>
+        <div id="place-bar" class="place-bar" role="toolbar" hidden></div>
+        <div id="view-ctl" class="view-ctl" role="group"><button data-view="in" data-i18n-title="zoomIn" aria-label="+">+</button><button data-view="out" data-i18n-title="zoomOut" aria-label="−">−</button><button data-view="fit" data-i18n-title="zoomFit" aria-label="⤢">⤢</button></div>
+        <div id="toast" class="toast" role="status" aria-live="polite"></div>
+      </section>
+      <aside class="panel" id="side-panel">
+        <section id="level-panel" class="level-panel" hidden></section>
+        <section id="kpis" class="kpi-panel" aria-labelledby="factory-heading"></section>
+        <section id="selection-panel" aria-labelledby="selection-heading">
+          <h2 id="selection-heading" data-i18n="selected">Machine inspector</h2>
+          <div id="inspector" class="inspector"></div>
+        </section>
+      </aside>
+    </main>
+    <div id="research-dialog" class="research-backdrop" hidden><div class="research-win" role="dialog" aria-labelledby="research-title"></div></div>
+    <div id="prod-dialog" class="research-backdrop" hidden><div class="research-win prod-win" role="dialog" aria-labelledby="prod-title"></div></div>
+    <dialog id="free-catch-up" aria-labelledby="free-catch-up-label"><span id="free-catch-up-label" data-i18n="freeCatchUp"></span></dialog>
+    <div id="overlay" class="overlay" hidden></div>
+    <script type="module" src="/src/client/main.ts"></script>
+  </body>
+</html>

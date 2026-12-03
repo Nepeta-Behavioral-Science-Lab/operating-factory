@@ -1,0 +1,547 @@
+// Competition room logic with no Cloudflare dependencies, so it can be unit tested.
+// The Durable Object in worker.ts stores and loads this state and handles the sockets.
+//
+// Teams: in a solo competition (teamSize 1) every player has a factory of their own,
+// keyed by the player id. In a team competition the room has a fixed set of teams,
+// each with one shared factory keyed by the team id; every member acts on it.
+//
+// Time model: the room clock starts when the host presses Start. Tick n of every
+// player's factory happens at startedAt + n * TICK_MS. A player's factory is only
+// simulated when needed (an action arrives, or the leaderboard is refreshed), so an
+// idle room costs nothing. All players use the same map and random seed.
+
+import {
+  DEFAULT_DATA, STARTER_MAP, applyAction, createGame, kpis, startAtTier, step, withExpansion,
+  type Action, type ExpansionLayout, type GameState,
+} from '../src/engine';
+import type { MapDef } from '../src/engine/map';
+import {
+  CODE_ALPHABET, MAX_PLAYERS, TEAM_CODE_LENGTH, TICK_MS, normaliseTeamCode, validName,
+  type BoardRow, type DeliveryMission, type RoomInfo, type RoomStatus, type TeamInfo,
+} from '../src/shared/protocol';
+
+const data = DEFAULT_DATA;
+export const MAPS: Record<string, MapDef> = { [STARTER_MAP.id]: STARTER_MAP };
+
+export interface RoomMeta {
+  campaignCode?: string;
+  teamOffset?: number;
+  /** An early end fences actions here until all heats agree on the common cutoff. */
+  frozenAt?: number;
+  code: string;
+  title: string;
+  hostKey: string;
+  mapId: string;
+  durationSec: number;
+  mission?: DeliveryMission;
+  status: RoomStatus;
+  createdAt: number;
+  startedAt: number;
+  endedAt: number;
+  seed: number;
+  /** Players per team; 1 (or missing, in rooms made before teams) is a solo competition. */
+  teamSize?: number;
+  teamCount?: number;
+  lobbyPick?: boolean;
+  /** Players buy extra floor areas; missing (rooms made before expansion) opens the whole map. */
+  expansion?: boolean;
+  /** Tier every factory starts at; missing means 1. */
+  startTier?: number;
+  /** How the host divided the floors for expansion; missing uses the map's own layout. */
+  layout?: ExpansionLayout;
+  /** Defect rate of every processing machine; missing (rooms made before it) means no defects. */
+  defectRate?: number;
+}
+
+export interface PlayerRec {
+  campaignReceipt?: string;
+  id: string;
+  name: string;
+  token: string;
+  joinedAt: number;
+  /** Team id in a team competition; null while unassigned. Unused in a solo competition. */
+  team?: string | null;
+}
+
+export interface TeamRec {
+  id: string;
+  no: number;
+  code: string;
+  /** The members said the team is complete: no auto-placement, team-code joins or late joiners. */
+  complete?: boolean;
+}
+
+/** Actions may name a tick this far ahead of the server clock (client clock skew). */
+const FUTURE_SLACK_TICKS = 20;
+/** The leaderboard refresh stops this far behind the clock, so actions in flight still land on time. */
+export const BOARD_LAG_TICKS = 20;
+
+export function randomId(len = 16): string {
+  const bytes = new Uint8Array(len);
+  crypto.getRandomValues(bytes);
+  const abc = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  return Array.from(bytes, (b) => abc[b % abc.length]).join('');
+}
+
+function randomCode(len: number): string {
+  const bytes = new Uint8Array(len);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => CODE_ALPHABET[b % CODE_ALPHABET.length]).join('');
+}
+
+interface CompetitionFactory extends GameState {
+  /** Stored alongside the engine state so a reload restores the first finish and its deliveries together. */
+  missionFinishTick?: number;
+}
+
+/** Negative means a ranks ahead. Equal scores share a rank regardless of display order. */
+function compareMission(a: NonNullable<BoardRow['mission']>, b: NonNullable<BoardRow['mission']>): number {
+  if (a.finishTick === null) return b.finishTick === null ? b.delivered - a.delivered : 1;
+  if (b.finishTick === null) return -1;
+  return a.finishTick - b.finishTick;
+}
+
+export class RoomCore {
+  meta: RoomMeta;
+  players = new Map<string, PlayerRec>();
+  /** Teams of a team competition, in team-number order. */
+  teams = new Map<string, TeamRec>();
+  /** Factory states by factory id (team id, or player id in a solo competition). */
+  states = new Map<string, CompetitionFactory>();
+  /** Factories whose state changed since it was last saved. */
+  dirty = new Set<string>();
+
+  constructor(meta: RoomMeta) {
+    this.meta = meta;
+    if (this.teamMode && !this.teams.size) {
+      const used = new Set<string>();
+      for (let no = 1; no <= (meta.teamCount ?? 2); no++) {
+        let code = randomCode(TEAM_CODE_LENGTH);
+        while (used.has(code)) code = randomCode(TEAM_CODE_LENGTH);
+        used.add(code);
+        this.teams.set(`T${no}`, { id: `T${no}`, no, code });
+      }
+    }
+  }
+
+  get teamMode(): boolean {
+    return (this.meta.teamSize ?? 1) > 1;
+  }
+
+  get teamSize(): number {
+    return this.meta.teamSize ?? 1;
+  }
+
+  get capacity(): number {
+    if (!this.teamMode) return MAX_PLAYERS;
+    // A complete team holds only the members it has.
+    let n = 0;
+    for (const t of this.teams.values()) n += t.complete ? this.members(t.id).length : this.teamSize;
+    return Math.min(MAX_PLAYERS, n);
+  }
+
+  /** The factory a player works on: their team's, or their own in a solo competition. */
+  factoryOf(playerId: string): string | null {
+    const p = this.players.get(playerId);
+    if (!p) return null;
+    return this.teamMode ? p.team ?? null : p.id;
+  }
+
+  /** Member ids of a team, in joining order. */
+  members(teamId: string): string[] {
+    const out: PlayerRec[] = [];
+    for (const p of this.players.values()) if (p.team === teamId) out.push(p);
+    return out.sort((a, b) => a.joinedAt - b.joinedAt).map((p) => p.id);
+  }
+
+  private hasRoom(teamId: string): boolean {
+    return this.members(teamId).length < this.teamSize;
+  }
+
+  /** Whether a team takes new members from auto-placement, team codes or the team list. */
+  private isOpen(teamId: string): boolean {
+    return !this.teams.get(teamId)?.complete && this.hasRoom(teamId);
+  }
+
+  /**
+   * Teams that hold back a normal start: teams with members that are neither full nor
+   * marked complete, counted after the players without a team are placed as Start would
+   * place them. Empty teams are not counted; they simply get no factory.
+   */
+  notReady(): { id: string; no: number; members: number }[] {
+    if (!this.teamMode) return [];
+    const size = new Map<string, number>();
+    for (const t of this.teams.values()) size.set(t.id, this.members(t.id).length);
+    let waiting = [...this.players.values()].filter((p) => !p.team).length;
+    for (; waiting > 0; waiting--) {
+      let best: string | null = null;
+      for (const t of this.teams.values()) {
+        const n = size.get(t.id)!;
+        if (!t.complete && n < this.teamSize && (best === null || n < size.get(best)!)) best = t.id;
+      }
+      if (!best) break;
+      size.set(best, size.get(best)! + 1);
+    }
+    const out: { id: string; no: number; members: number }[] = [];
+    for (const t of this.teams.values()) {
+      const n = size.get(t.id)!;
+      if (n > 0 && n < this.teamSize && !t.complete) out.push({ id: t.id, no: t.no, members: n });
+    }
+    return out;
+  }
+
+  /** A member (or the host) marks a team complete, or opens it again. */
+  setComplete(teamId: string | null | undefined, complete: boolean): string | null {
+    if (!this.teamMode) return 'This is a solo competition.';
+    if (this.meta.status === 'ended') return 'This competition has ended.';
+    const t = teamId ? this.teams.get(teamId) : undefined;
+    if (!t) return 'Team not found.';
+    if (complete && !this.members(t.id).length) return 'An empty team cannot be marked complete.';
+    t.complete = complete;
+    return null;
+  }
+
+  /** The team with the fewest members that still has room (lowest number on a tie), or null. */
+  private smallestTeam(): string | null {
+    let best: string | null = null;
+    let bestN = Infinity;
+    for (const t of this.teams.values()) {
+      const n = this.members(t.id).length;
+      if (!t.complete && n < this.teamSize && n < bestN) {
+        best = t.id;
+        bestN = n;
+      }
+    }
+    return best;
+  }
+
+  get durationTicks(): number {
+    return Math.round((this.meta.durationSec * 1000) / TICK_MS);
+  }
+
+  /** The room tick for a wall-clock time, from 0 at the start to the end of the competition. */
+  clockTick(now: number): number {
+    if (this.meta.frozenAt !== undefined) now = Math.min(now, this.meta.frozenAt);
+    if (this.meta.status === 'lobby') return 0;
+    if (this.meta.status === 'ended') return this.endTick();
+    return Math.max(0, Math.min(this.durationTicks, Math.floor((now - this.meta.startedAt) / TICK_MS)));
+  }
+
+  private endTick(): number {
+    return Math.min(this.durationTicks, Math.floor((this.meta.endedAt - this.meta.startedAt) / TICK_MS));
+  }
+
+  info(forHost: boolean, online: Set<string> = new Set()): RoomInfo {
+    const m = this.meta;
+    return {
+      code: m.code,
+      ...(m.campaignCode && { campaignCode: m.campaignCode, campaignBoardPush: true }),
+      title: m.title,
+      status: m.status,
+      mapId: m.mapId,
+      durationSec: m.durationSec,
+      ...(m.mission && { mission: m.mission }),
+      startedAt: m.startedAt,
+      endedAt: m.endedAt,
+      playerCount: this.players.size,
+      teamSize: this.teamSize,
+      teamCount: this.teamMode ? this.teams.size : 0,
+      lobbyPick: this.teamMode && this.meta.lobbyPick !== false,
+      expansion: this.meta.expansion === true,
+      startTier: this.meta.startTier ?? 1,
+      expansionLayout: this.meta.expansion === true ? this.layout : undefined,
+      defectRate: this.meta.defectRate ?? 0,
+      players: forHost
+        ? [...this.players.values()].map((p) => ({ id: p.id, name: p.name, online: online.has(p.id), team: p.team ?? null }))
+        : undefined,
+    };
+  }
+
+  /** Room information for one receiver: the host (forPlayer undefined) or a player. */
+  infoFor(forPlayer: string | undefined, online: Set<string> = new Set()): RoomInfo {
+    const info = this.info(forPlayer === undefined, online);
+    if (!this.teamMode) return info;
+    const mine = forPlayer === undefined ? undefined : this.players.get(forPlayer)?.team ?? null;
+    info.teams = [...this.teams.values()].map((t): TeamInfo => ({
+      id: t.id,
+      no: t.no,
+      code: forPlayer === undefined || mine === t.id ? t.code : undefined,
+      complete: t.complete === true,
+      members: this.members(t.id).map((id) => ({ id, name: this.players.get(id)!.name })),
+    }));
+    if (forPlayer === undefined && this.meta.status === 'lobby') info.notReady = this.notReady();
+    if (forPlayer !== undefined) info.yourTeam = mine;
+    return info;
+  }
+
+  join(rawName: string, now: number, teamCode = ''): { ok: true; player: PlayerRec } | { ok: false; error: string } {
+    if (this.meta.status === 'ended') return { ok: false, error: 'This competition has ended.' };
+    if (this.players.size >= this.capacity) return { ok: false, error: 'This room is full.' };
+    const base = validName(rawName);
+    if (!base) return { ok: false, error: 'Please enter a name of 1 to 24 characters.' };
+    let team: string | null = null;
+    if (this.teamMode) {
+      const code = normaliseTeamCode(teamCode);
+      if (code) {
+        const t = [...this.teams.values()].find((x) => x.code === code);
+        if (!t) return { ok: false, error: 'Team code not found.' };
+        if (t.complete) return { ok: false, error: 'This team has said it is complete.' };
+        if (!this.hasRoom(t.id)) return { ok: false, error: 'This team is full.' };
+        team = t.id;
+      } else if (this.meta.status === 'running') {
+        // Teams are fixed once the competition starts: a late joiner fills the smallest team.
+        team = this.smallestTeam();
+        if (!team) return { ok: false, error: 'This room is full.' };
+      }
+    }
+    // Keep names unique so the leaderboard is readable: "Amy", "Amy (2)", ...
+    const taken = new Set([...this.players.values()].map((p) => p.name.toLowerCase()));
+    let name = base;
+    for (let n = 2; taken.has(name.toLowerCase()); n++) name = `${base} (${n})`;
+    const player: PlayerRec = { id: randomId(10), name, token: randomId(24), joinedAt: now };
+    if (this.teamMode) player.team = team;
+    this.players.set(player.id, player);
+    if (this.meta.status === 'running') {
+      const f = this.factoryOf(player.id);
+      if (f && !this.states.has(f)) this.newFactory(f, now);
+    }
+    return { ok: true, player };
+  }
+
+  /** A player chooses a team (or leaves one) in the lobby. */
+  pickTeam(playerId: string, teamId: string | null): string | null {
+    if (!this.teamMode) return 'This is a solo competition.';
+    if (this.meta.lobbyPick === false) return 'The host assigns the teams.';
+    if (teamId !== null && this.players.get(playerId)?.team !== teamId && this.teams.get(teamId)?.complete) {
+      return 'This team has said it is complete.';
+    }
+    return this.assign(playerId, teamId);
+  }
+
+  /** The host moves a player to a team (or makes them unassigned) in the lobby. */
+  move(playerId: string, teamId: string | null): string | null {
+    if (!this.teamMode) return 'This is a solo competition.';
+    return this.assign(playerId, teamId);
+  }
+
+  private assign(playerId: string, teamId: string | null): string | null {
+    if (this.meta.status !== 'lobby') return 'Teams are locked once the competition starts.';
+    const p = this.players.get(playerId);
+    if (!p) return 'Player not found.';
+    if (teamId !== null) {
+      if (!this.teams.has(teamId)) return 'Team not found.';
+      if (p.team !== teamId && !this.hasRoom(teamId)) return 'This team is full.';
+    }
+    const before = p.team ?? null;
+    p.team = teamId;
+    // A complete team whose last member leaves is open again.
+    const left = before ? this.teams.get(before) : undefined;
+    if (left && !this.members(left.id).length) left.complete = false;
+    return null;
+  }
+
+  /** Put every unassigned player, in random order, into the team with the fewest members. */
+  balance(): number {
+    if (!this.teamMode) return 0;
+    const waiting = [...this.players.values()].filter((p) => !p.team);
+    const rnd = new Uint32Array(waiting.length);
+    crypto.getRandomValues(rnd);
+    for (let i = waiting.length - 1; i > 0; i--) {
+      const j = rnd[i] % (i + 1);
+      [waiting[i], waiting[j]] = [waiting[j], waiting[i]];
+    }
+    let n = 0;
+    for (const p of waiting) {
+      const t = this.smallestTeam();
+      if (!t) break;
+      p.team = t;
+      n++;
+    }
+    return n;
+  }
+
+  auth(id: string, token: string): PlayerRec | null {
+    const p = this.players.get(id);
+    return p && p.token === token ? p : null;
+  }
+
+  /** The expansion layout the factories use. */
+  get layout(): ExpansionLayout | undefined {
+    return this.meta.layout ?? MAPS[this.meta.mapId].expansion;
+  }
+
+  private newFactory(id: string, now: number) {
+    const map = withExpansion(MAPS[this.meta.mapId], this.layout);
+    const s = startAtTier(createGame(map, this.meta.seed, { openMap: this.meta.expansion !== true, defectRate: this.meta.defectRate ?? 0 }), DEFAULT_DATA, this.meta.startTier ?? 1);
+    // A late joiner starts with an empty factory at the current room time.
+    s.tick = this.clockTick(now);
+    this.states.set(id, s);
+    this.dirty.add(id);
+  }
+
+  /**
+   * Start the competition. Without force it refuses while a team with members is neither
+   * full nor complete; the host's force start goes ahead anyway.
+   */
+  start(now: number, force = false): string | null {
+    if (this.meta.status !== 'lobby') return 'The competition has already started.';
+    if (this.teamMode) {
+      if (!force && this.notReady().length) return 'Some teams are not complete yet.';
+      this.balance();
+      this.meta.status = 'running';
+      this.meta.startedAt = now;
+      for (const t of this.teams.values()) {
+        const [first] = this.members(t.id);
+        if (first) this.newFactory(t.id, Math.max(now, this.players.get(first)!.joinedAt));
+      }
+      return null;
+    }
+    this.meta.status = 'running';
+    this.meta.startedAt = now;
+    for (const p of this.players.values()) this.newFactory(p.id, Math.max(now, p.joinedAt));
+    return null;
+  }
+
+  /** Simulate one factory up to a tick (never past the end of the competition). */
+  advance(id: string, tick: number) {
+    const s = this.states.get(id);
+    if (!s) return;
+    const limit = this.meta.status === 'ended' ? this.endTick() : this.durationTicks;
+    const target = Math.min(tick, limit);
+    if (s.tick >= target) return;
+    const mission = this.meta.mission;
+    while (s.tick < target) {
+      step(s, data);
+      if (mission && s.missionFinishTick === undefined && (s.stats.sold[mission.item] ?? 0) >= mission.quantity) {
+        // step() increments the factory tick after processing deliveries. This is elapsed room time.
+        s.missionFinishTick = s.tick;
+      }
+    }
+    this.dirty.add(id);
+  }
+
+  advanceAll(now: number, lag = BOARD_LAG_TICKS) {
+    const t = Math.max(0, this.clockTick(now) - (this.meta.status === 'running' ? lag : 0));
+    for (const id of this.states.keys()) this.advance(id, t);
+  }
+
+  /**
+   * Apply a player's action. The client proposes the tick at which it applied the action
+   * locally; the server uses it when it is not in the past for this factory and not too far
+   * ahead of the clock. Otherwise the action lands at the current tick and the client resyncs.
+   */
+  act(playerId: string, action: Action, proposedTick: number, now: number): { ok: boolean; error?: string; tick: number; factory?: string } {
+    const id = this.factoryOf(playerId) ?? '';
+    const s = this.states.get(id);
+    if (this.meta.status !== 'running' || !s) return { ok: false, error: 'The competition is not running.', tick: s?.tick ?? 0 };
+    const clock = this.clockTick(now);
+    if (clock >= this.durationTicks) return { ok: false, error: 'Time is up.', tick: s.tick };
+    // Mission races timestamp builds on receipt, including after a factory was idle.
+    let at = !this.meta.mission && !this.meta.campaignCode && Number.isInteger(proposedTick) ? proposedTick : clock;
+    if (at < s.tick || at > clock + FUTURE_SLACK_TICKS) at = Math.max(s.tick, clock);
+    this.advance(id, at);
+    const r = applyAction(s, data, action);
+    this.dirty.add(id);
+    return r.ok ? { ok: true, tick: s.tick, factory: id } : { ok: false, error: r.error, tick: s.tick };
+  }
+
+  end(now: number) {
+    if (this.meta.status === 'ended') return;
+    if (this.meta.status === 'lobby') this.meta.startedAt = now;
+    this.meta.status = 'ended';
+    this.meta.endedAt = Math.min(now, this.meta.startedAt + this.meta.durationSec * 1000);
+    const t = this.endTick();
+    for (const id of this.states.keys()) this.advance(id, t);
+  }
+
+  /** True once the clock has passed the competition's length. */
+  timeUp(now: number): boolean {
+    return this.meta.status === 'running' && now - this.meta.startedAt >= this.meta.durationSec * 1000;
+  }
+
+  leaderboard(): BoardRow[] {
+    const rows: BoardRow[] = [];
+    for (const [id, s] of this.states) {
+      const team = this.teams.get(id);
+      const p = team ? null : this.players.get(id);
+      if (!team && !p) continue;
+      const k = kpis(s, data);
+      let equipment = 0;
+      let machines = 0;
+      for (const key in s.entities) {
+        equipment += s.entities[key].spent;
+        if (s.entities[key].type !== 'conveyor') machines++;
+      }
+      const worth = {
+        cash: s.cash,
+        equipment: equipment * data.refundRate,
+        land: s.zones.reduce((total, zone) => total + zone.paid, 0),
+      };
+      rows.push({
+        id,
+        name: team ? `Team ${team.no}` : p!.name,
+        ...(team ? { teamNo: team.no, members: this.members(id).map((m) => this.players.get(m)!.name) } : {}),
+        rank: 0,
+        // Apply the refund rate to total equipment cost before rounding the score.
+        netWorth: Math.round(worth.cash + worth.equipment + worth.land),
+        worth,
+        ...(this.meta.mission && {
+          mission: {
+            delivered: Math.min(s.stats.sold[this.meta.mission.item] ?? 0, this.meta.mission.quantity),
+            finishTick: s.missionFinishTick ?? null,
+          },
+        }),
+        revenue: Math.round(k.revenue),
+        profit: Math.round(k.profit),
+        throughputPerMin: Math.round(k.throughputPerMin * 10) / 10,
+        wip: k.wip,
+        leadSec: Math.round(k.avgLeadSec * 10) / 10,
+        machines,
+        defectsReturned: s.stats.defectsShipped,
+        defectsCaught: s.stats.defectsCaught,
+      });
+    }
+    return rankBoardRows(rows, this.meta.mission);
+  }
+}
+
+/** Score from official elapsed ticks or net worth, independent of which heat reported first. */
+export function rankBoardRows(rows: BoardRow[], mission?: DeliveryMission): BoardRow[] {
+  const score = (a: BoardRow, b: BoardRow) => mission && a.mission && b.mission
+    ? compareMission(a.mission, b.mission) : b.netWorth - a.netWorth;
+  rows.sort((a, b) => score(a, b) || (mission ? 0 : b.revenue - a.revenue) || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  rows.forEach((r, i) => { r.rank = i > 0 && score(r, rows[i - 1]) === 0 ? rows[i - 1].rank : i + 1; });
+  return rows;
+}
+
+/** Results as CSV for the instructor's records. */
+export function resultsCsv(core: RoomCore, rows: BoardRow[]): string {
+  return boardCsv(core.meta, rows);
+}
+
+export function boardCsv(meta: Pick<RoomMeta, 'title' | 'code' | 'durationSec' | 'teamSize' | 'mission' | 'defectRate'>, rows: BoardRow[]): string {
+  const teamMode = (meta.teamSize ?? 1) > 1;
+  const esc = (v: string | number) => {
+    let s = String(v);
+    // Spreadsheet programs run text that starts with = + - @ (or a tab or carriage return) as a
+    // formula. Player names are typed by students, so such text is kept as plain text.
+    if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const head = ['rank', 'name', 'net_worth', 'revenue', 'profit', 'throughput_per_min', 'wip', 'avg_lead_time_sec', 'machines', 'defects_returned', 'defects_caught'];
+  const mission = meta.mission;
+  if (mission) head.push('mission_item', 'mission_target', 'delivered', 'finish_seconds');
+  if (teamMode) head.push('members');
+  const lines = rows.map((r) => {
+    const cells: (string | number)[] = [r.rank, r.name, r.netWorth, r.revenue, r.profit, r.throughputPerMin, r.wip, r.leadSec, r.machines, r.defectsReturned, r.defectsCaught];
+    if (mission && r.mission) {
+      const { delivered, finishTick } = r.mission;
+      cells.push(mission.item, mission.quantity, delivered, finishTick === null ? '' : (finishTick * TICK_MS) / 1000);
+    }
+    if (teamMode) cells.push((r.members ?? []).join('; '));
+    return cells.map(esc).join(',');
+  });
+  const format = teamMode ? `, teams of up to ${meta.teamSize}` : ', solo';
+  const quality = `, defect rate ${Math.round((meta.defectRate ?? 0) * 100)}%`;
+  return [`# ${meta.title.replace(/[\r\n]+/g, ' ')} (${meta.code}), ${Math.round(meta.durationSec / 60)} min${format}${quality}`, head.join(','), ...lines].join('\n') + '\n';
+}

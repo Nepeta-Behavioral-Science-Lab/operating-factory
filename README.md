@@ -1,0 +1,56 @@
+# Factory Ops
+
+[Play the live demo](https://omfactory.managist.today/) · [繁體中文](README.zh-TW.md)
+
+Factory Ops is a browser game for teaching operations management. Students lay out machines and conveyors, then watch how a change at one workstation affects throughput, work in progress, lead time, and profit. The interface and lessons are available in English and Traditional Chinese.
+
+| Mode | What you can do | Where it runs |
+| --- | --- | --- |
+| Practice path | Work through seven guided challenges, from finding a bottleneck to shipping defect-free goods. Instructors can preview all levels by adding `?all` to the game URL. | Browser |
+| Free play | Build a factory at your own pace. Progress is saved in the browser. Use **Export save** to move a factory to another device. | Browser |
+| Competition | Host a timed room for individuals or teams. Rank factories by net worth or give them a delivery target. Share a join code or QR code and export the results as CSV. Large-event campaigns combine standings across rooms. | Cloudflare Worker and Durable Objects |
+
+For lesson planning, the [production capacity table](docs/120226-v03-production-capacity.md) gives gross output and expected good units per minute for each machine and upgrade level.
+
+## Run a release locally
+
+Install Git and Node.js 22.12 or later with npm. From a terminal, download the v0.1.1 preview and install its pinned dependencies.
+
+```sh
+git clone --branch v0.1.1 https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory.git
+cd operating-factory
+npm ci
+```
+
+For Practice or Free play, run `npm run dev` and open the local address Vite prints (usually `http://localhost:5173`). For **all three modes**, run the following command instead. It builds the client and starts a local Cloudflare runtime with room storage. You can try it without a Cloudflare account.
+
+```sh
+npm run dev:server
+```
+
+Open `http://127.0.0.1:8787`. In **Competition**, create a room. Open the same address in a private browser window, join with the room code and a player name, and confirm the player appears in the host lobby. This checks the API and the live connection before class.
+
+## Host single-player on your own web server
+
+Run `npm run build` and copy the **contents** of `dist/` to the document root of an HTTPS site on your web server (for example, Nginx or Apache). Include the generated `assets/` directory. Open the site at the root of its domain or subdomain and start a practice level. Students need only a browser. To offer competition rooms on the same site, use the full deployment below.
+
+## Host multiplayer on your Cloudflare account
+
+The Worker serves the built game and routes `/api/*` requests and WebSocket connections to the competition backend. The `ROOM` and `CAMPAIGN` Durable Objects store the simulation and standings. Deploy the client and backend together so they share one origin.
+
+1. In [wrangler.jsonc](wrangler.jsonc), set `name` to a Worker name of your choice. For a first deployment on your account’s `workers.dev` subdomain, remove the entire `routes` entry and set `workers_dev` to `true`. For a custom domain, replace `omfactory.managist.today` with a hostname in your Cloudflare zone and keep `custom_domain` set to `true`. Keep the asset binding, Durable Object bindings, and migrations.
+2. From the repository root, sign in to Cloudflare, run the tests, and deploy.
+
+   ```sh
+   npx wrangler login
+   npm test
+   npm run deploy
+   ```
+
+3. Open the HTTPS address Wrangler reports. Repeat the two-window room check above. Share **your deployed address** or its room QR code with students. A `localhost` link points each student back to their own device.
+
+If Practice loads but joining a room fails, check that your domain points to the Worker, that `/api/*` reaches it, and that any proxy in front of the Worker forwards WebSocket upgrades. The in-game **Controls** panel lists mouse, touch, and keyboard commands.
+
+## Credits and licensing
+
+Factory Ops is made by Nepeta Behavioral Science Lab. The source code uses the [MIT License](LICENSE). The machine and item illustrations, practice lesson text, and documents under `docs/` use [CC BY-NC-SA 4.0](LICENSE-CONTENT.md). When adapting these materials for noncommercial teaching, credit the lab, identify your changes, and share the adapted materials under the same license. See the [third-party notices](THIRD_PARTY_NOTICES.md) for bundled software.
