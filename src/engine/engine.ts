@@ -108,6 +108,13 @@ export interface Rules {
   openFloors?: boolean;
   /** Tier the game started at (1 when missing); see startAtTier. */
   startTier?: number;
+  /** Highest tier the game can unlock. Missing allows all tiers. */
+  maxTier?: number;
+  /**
+   * How far below zero cash may go (dollars) for extractors and purchasing docks to keep buying
+   * materials. Missing or 0: they stop at zero. Building, upgrades and research labs never borrow.
+   */
+  creditLimit?: number;
 }
 
 /** An area of the map that can be bought, as kept in the game state. */
@@ -243,6 +250,25 @@ export const MAX_BUFFER = 10;
 /** Defect rates a host or player can choose for a competition or free game, and the default. */
 export const DEFECT_RATE_CHOICES = [0, 0.02, 0.05, 0.1] as const;
 export const DEFAULT_DEFECT_RATE = 0.05;
+/** Credit limits a host or player can choose for a competition or free game, and the default. */
+export const CREDIT_LIMIT_CHOICES = [0, 500, 1000, 2000, 5000] as const;
+export const DEFAULT_CREDIT_LIMIT = 500;
+
+/** How far below zero cash may go to buy materials (0 when the game has no credit). */
+export function creditLimitOf(state: GameState): number {
+  return Math.max(0, state.rules.creditLimit ?? 0);
+}
+
+/** Credit still available for materials: the limit while cash is positive, less once it is used. */
+export function creditLeft(state: GameState): number {
+  const limit = creditLimitOf(state);
+  return Math.max(0, Math.min(limit, state.cash + limit));
+}
+
+/** Whether materials costing `price` may be bought now, using credit where the game allows it. */
+function canPayForMaterial(state: GameState, price: number): boolean {
+  return state.cash - price >= -creditLimitOf(state);
+}
 export const SIX_SIGMA_RATE = 3.4 / 1_000_000;
 export const SIX_SIGMA_RP = 250;
 
@@ -348,7 +374,7 @@ export function createGame(map: MapDef, seed = 1, rules: Rules = {}): GameState 
  */
 export function startAtTier(state: GameState, data: GameData, tier: number): GameState {
   const def = data.startTiers.find((t) => t.tier === tier);
-  if (!def || tier <= 1) return state;
+  if (!def || tier <= 1 || !tierAllowed(state, tier)) return state;
   state.rules.startTier = tier;
   state.researched = [...new Set([...state.researched, ...def.research])];
   state.milestones = [...new Set([...state.milestones, ...def.milestones])];
@@ -386,10 +412,25 @@ export function floorAt(state: GameState, y: number): FloorState | undefined {
   return state.floors.find((f) => y >= f.y0 && y < f.y0 + f.height);
 }
 
-/** Whether a floor is open for building: its milestone is reached, or it needs none. */
+export function tierAllowed(state: GameState, tier: number): boolean {
+  return tier <= (state.rules.maxTier ?? Infinity);
+}
+
+/** Whether a floor is available in this game and open for building. */
 export function floorOpen(state: GameState, data: GameData, id: number): boolean {
   const m = data.floors.find((f) => f.id === id)?.milestone;
-  return !m || !!state.rules.openFloors || state.milestones.includes(m);
+  return tierAllowed(state, id) && (!m || !!state.rules.openFloors || state.milestones.includes(m));
+}
+
+export function milestoneTier(data: GameData, id: string): number {
+  return data.floors.find((f) => f.milestone === id)?.id ?? 1;
+}
+
+/** Research follows the tier of its milestone and prerequisites. */
+export function researchTier(data: GameData, id: string): number {
+  const r = data.research[id];
+  const own = r.milestone ? milestoneTier(data, r.milestone) : 1;
+  return Math.max(own, ...r.requires.map((q) => researchTier(data, q)));
 }
 
 export function isUnlocked(state: GameState, research?: string): boolean {
@@ -412,7 +453,7 @@ export function milestoneProgress(state: GameState, data: GameData, id: string):
 
 function checkMilestones(state: GameState, data: GameData): void {
   for (const id in data.milestones) {
-    if (state.milestones.includes(id)) continue;
+    if (state.milestones.includes(id) || !tierAllowed(state, milestoneTier(data, id))) continue;
     const p = milestoneProgress(state, data, id);
     if (p.value >= p.target) state.milestones.push(id);
   }
@@ -835,6 +876,7 @@ export function applyAction(state: GameState, data: GameData, a: Action): Action
     case 'buyZone': {
       const z = state.zones.find((q) => q.id === a.zone);
       if (!z) return { ok: false, error: 'Unknown area.' };
+      if (!tierAllowed(state, zoneFloor(state, z))) return { ok: false, error: 'This floor is not open yet.' };
       if (z.bought) return { ok: false, error: 'This area is already yours.' };
       if (z.research && !state.researched.includes(z.research)) return { ok: false, error: 'Research the prerequisites first.' };
       const price = zonePrice(state, z);
@@ -880,6 +922,7 @@ export function applyAction(state: GameState, data: GameData, a: Action): Action
     case 'research': {
       const r = data.research[a.node];
       if (!r) return { ok: false, error: 'Unknown research.' };
+      if (!tierAllowed(state, researchTier(data, r.id))) return { ok: false, error: 'This research is above the maximum tier.' };
       if (state.researched.includes(r.id)) return { ok: false, error: 'Already researched.' };
       if (!r.requires.every((q) => state.researched.includes(q))) return { ok: false, error: 'Research the prerequisites first.' };
       if (r.milestone && !state.milestones.includes(r.milestone)) return { ok: false, error: 'Reach the milestone first.' };
@@ -1249,7 +1292,7 @@ function stepExtractor(state: GameState, data: GameData, e: Entity, def: Machine
   // Raw material is bought as it is released, so releasing more than the line can use ties up cash.
   const price = data.items[item]?.buyPrice ?? 0;
   if (price > 0) {
-    if (state.cash < price) {
+    if (!canPayForMaterial(state, price)) {
       e.status = 'noCash';
       return false;
     }
@@ -1285,7 +1328,7 @@ function stepPurchaser(state: GameState, data: GameData, e: Entity, def: Machine
     return false;
   }
   const price = purchasePrice(data, item);
-  if (state.cash < price) {
+  if (!canPayForMaterial(state, price)) {
     e.status = 'noCash';
     return false;
   }

@@ -1,6 +1,6 @@
 // One campaign owns enrollment, the official clock and standings. Each room owns its factories.
 import { DurableObject } from 'cloudflare:workers';
-import { CODE_ALPHABET, CODE_LENGTH, validName, type BoardRow, type JoinResponse, type RoomInfo } from '../src/shared/protocol';
+import { CODE_ALPHABET, CODE_LENGTH, cancellationError, validName, type BoardRow, type JoinResponse, type RoomInfo } from '../src/shared/protocol';
 import { MAPS, boardCsv, randomId, rankBoardRows } from './room-core';
 import type { Env, RoomSettings } from './worker';
 
@@ -8,13 +8,14 @@ const FACTORIES_PER_ROOM = 25;
 const REFRESH_MS = 10_000;
 const RETENTION_MS = 3 * 24 * 3600 * 1000;
 
-interface Heat { code: string; ready: boolean; players: number }
+interface Heat { code: string; ready: boolean; players: number; cancelled?: boolean }
 interface CampaignMeta {
   code: string; title: string; hostKey: string; durationSec: number; settings: RoomSettings;
   capacity: number; seed: number; createdAt: number; startedAt: number; closingAt: number; endedAt: number;
   // Older deployments only scheduled the deadline and never distributed their final board.
   standingsScheduled?: boolean;
   pendingFinal?: number[];
+  cancelledAt?: number;
   published: boolean; heats: Heat[]; occupancy: number[]; admitted: number;
 }
 interface Ticket extends JoinResponse { roomCode: string; teamNo?: number }
@@ -39,10 +40,12 @@ function info(m: CampaignMeta): RoomInfo {
   const s = m.settings;
   return {
     code: m.code, title: m.title, durationSec: m.durationSec, mission: s.mission,
-    mapId: Object.keys(MAPS)[0], status: m.published ? 'ended' : m.startedAt ? 'running' : 'lobby',
-    startedAt: m.startedAt, endedAt: m.endedAt, playerCount: m.admitted,
-    teamSize: s.teamSize, teamCount: s.teamCount, lobbyPick: s.lobbyPick, startTier: s.startTier,
+    mapId: Object.keys(MAPS)[0], status: m.cancelledAt ? 'cancelled' : m.published ? 'ended' : m.startedAt ? 'running' : 'lobby',
+    startedAt: m.startedAt, endedAt: m.cancelledAt ?? m.endedAt, playerCount: m.admitted, capacity: m.capacity,
+    cancellationPending: !!m.cancelledAt && m.heats.some(h => h.ready && !h.cancelled),
+    teamSize: s.teamSize, teamCount: s.teamCount, lobbyPick: s.lobbyPick, startTier: s.startTier, maxTier: s.maxTier,
     expansion: s.expansion, expansionLayout: s.expansion ? s.layout : undefined, defectRate: s.defectRate,
+    creditLimit: s.creditLimit ?? 0,
   };
 }
 
@@ -50,6 +53,7 @@ export class Campaign extends DurableObject<Env> {
   private initializing = new Map<number, Promise<string>>();
   private enrolling = new Map<string, Promise<Ticket>>();
   private phase?: Promise<void>;
+  private cancelling?: Promise<void>;
   private refresh?: { epoch: string; board: Promise<Standing> };
   private synced = new Map<number, string>();
 
@@ -88,6 +92,7 @@ export class Campaign extends DurableObject<Env> {
   private async createHeat(i: number) {
     for (let attempt = 0; attempt < 5; attempt++) {
       const m = this.meta();
+      if (m.cancelledAt) throw new ApiError('This competition was cancelled.', 409);
       const code = m.heats[i].code;
       const offset = i * FACTORIES_PER_ROOM;
       const teamCount = Math.min(FACTORIES_PER_ROOM, Math.max(0, m.settings.teamCount - offset));
@@ -104,12 +109,13 @@ export class Campaign extends DurableObject<Env> {
   // Reserve synchronously before crossing an object boundary. A lost response retains the same seat and receipt.
   private reserve(id: string, name: string, requestedTeam: number | null): Reservation {
     return this.ctx.storage.transactionSync(() => {
+      const m = this.meta();
+      if (m.cancelledAt) throw new ApiError('This competition was cancelled.', 409);
       const existing = this.kv.get<Reservation>(`join:${id}`);
       if (existing) {
         if (existing.name !== name || existing.requestedTeam !== requestedTeam) throw new ApiError('Join request already used.', 409);
         return existing;
       }
-      const m = this.meta();
       if (m.closingAt || (m.startedAt && Date.now() >= m.startedAt + m.durationSec * 1000)) throw new ApiError('This campaign has ended.', 409);
       if (requestedTeam !== null && (m.settings.teamSize === 1 || !m.settings.lobbyPick || requestedTeam > m.occupancy.length)) {
         throw new ApiError('Team number unavailable.', 400);
@@ -137,6 +143,7 @@ export class Campaign extends DurableObject<Env> {
     if (r.ticket) {
       const m = this.meta();
       if (!m.published) await this.syncClock(Math.floor(r.factory / FACTORIES_PER_ROOM), r.ticket.roomCode, m);
+      if (this.meta().cancelledAt) throw new ApiError('This competition was cancelled.', 409);
       return r.ticket;
     }
     return this.enroll(id, r);
@@ -152,6 +159,7 @@ export class Campaign extends DurableObject<Env> {
     const i = Math.floor(r.factory / FACTORIES_PER_ROOM);
     const code = await this.ensureHeat(i);
     const m = this.meta();
+    if (m.cancelledAt) throw new ApiError('This competition was cancelled.', 409);
     const teamNo = m.settings.teamSize > 1 ? r.factory + 1 : undefined;
     const joined = await this.room(code).campaignJoin(m.code, id, r.name, teamNo ? r.factory % FACTORIES_PER_ROOM + 1 : null);
     if ('error' in joined) {
@@ -167,6 +175,7 @@ export class Campaign extends DurableObject<Env> {
     const ticket: Ticket = { playerId: joined.playerId, token: joined.token, roomCode: code, teamNo };
     this.ctx.storage.transactionSync(() => {
       const current = this.meta();
+      if (current.cancelledAt) throw new ApiError('This competition was cancelled.', 409);
       current.admitted++;
       current.heats[i].players++;
       this.kv.delete(`pending:${id}`);
@@ -176,12 +185,13 @@ export class Campaign extends DurableObject<Env> {
     });
     // A late arrival may be the first student in a previously empty heat. Start it after admission.
     await this.syncClock(i, code, this.meta());
+    if (this.meta().cancelledAt) throw new ApiError('This competition was cancelled.', 409);
     return ticket;
   }
 
   private async syncClock(i: number, code: string, m: CampaignMeta) {
     const epoch = `${m.startedAt}/${m.endedAt}`;
-    if (this.synced.get(i) === epoch || !m.startedAt) return;
+    if (this.synced.get(i) === epoch || !m.startedAt || this.meta().cancelledAt) return;
     await this.room(code).campaignClock(m.code, m.startedAt, m.endedAt);
     this.synced.set(i, epoch);
   }
@@ -191,13 +201,13 @@ export class Campaign extends DurableObject<Env> {
   }
   private async advanceClock() {
     const m = this.meta();
-    if (!m.startedAt || m.published) return;
+    if (!m.startedAt || m.published || m.cancelledAt) return;
     const deadline = m.startedAt + m.durationSec * 1000;
     if (Date.now() >= deadline && !m.closingAt) { m.closingAt = deadline; this.kv.put('meta', m); }
     const active = activeHeats(m);
     await Promise.all(active.map(async i => this.syncClock(i, await this.ensureHeat(i), m)));
     const closing = this.meta();
-    if (!closing.closingAt || closing.endedAt) return;
+    if (!closing.closingAt || closing.endedAt || closing.cancelledAt) return;
     // Resolve pre-cutoff reservations, including a child admission whose reply was lost before a restart.
     const pending = Array.from(this.kv.list({ prefix: 'pending:' }), ([key]) => key);
     for (const key of pending) {
@@ -220,6 +230,7 @@ export class Campaign extends DurableObject<Env> {
 
   private async board(): Promise<Standing> {
     const m = this.meta();
+    if (m.cancelledAt) return { rows: [], byHeat: new Map(), asOf: m.cancelledAt, final: true };
     if (m.startedAt && !m.standingsScheduled) {
       m.standingsScheduled = true;
       if (m.published) m.pendingFinal = activeHeats(m);
@@ -247,6 +258,7 @@ export class Campaign extends DurableObject<Env> {
     await this.advance();
     if (this.meta().closingAt && !this.meta().endedAt) await this.advance();
     const m = this.meta();
+    if (m.cancelledAt) return { rows: [], byHeat: new Map(), asOf: m.cancelledAt, final: true };
     const asOf = m.endedAt || Date.now();
     const active = activeHeats(m);
     const chunks = await Promise.all(active.map(async i => {
@@ -282,7 +294,7 @@ export class Campaign extends DurableObject<Env> {
 
   private async pushStandings(board: Standing) {
     const m = this.meta();
-    if (!board.final && m.closingAt) return;
+    if (m.cancelledAt || (!board.final && m.closingAt)) return;
     const top = board.rows.slice(0, 10);
     const targets = board.final ? m.pendingFinal ?? [] : [...board.byHeat.keys()];
     const deliveries = await Promise.allSettled(targets.map(i => this.room(m.heats[i].code).campaignStandings({
@@ -295,6 +307,39 @@ export class Campaign extends DurableObject<Env> {
       current.pendingFinal = (current.pendingFinal ?? []).filter(i => !delivered.has(i));
       this.kv.put('meta', current);
     }
+  }
+
+  private stopHeats() {
+    this.cancelling ??= this.propagateCancellation().finally(() => { this.cancelling = undefined; });
+    return this.cancelling;
+  }
+
+  private async propagateCancellation() {
+    // Record a retry before crossing an object boundary. Rooms acknowledge independently.
+    await this.ctx.storage.setAlarm(Date.now() + REFRESH_MS);
+    await Promise.allSettled(this.initializing.values());
+    const m = this.meta();
+    const targets = m.heats.filter(h => h.ready && !h.cancelled);
+    const stopped = await Promise.allSettled(targets.map(h => this.room(h.code).campaignCancel(m.code, m.cancelledAt!)));
+    const acknowledged = new Set(targets.filter((_, i) => stopped[i].status === 'fulfilled').map(h => h.code));
+    const current = this.meta();
+    for (const h of current.heats) if (acknowledged.has(h.code)) h.cancelled = true;
+    this.kv.put('meta', current);
+    if (!info(current).cancellationPending) await this.ctx.storage.setAlarm(current.createdAt + RETENTION_MS);
+  }
+
+  private async cancel(req: Request) {
+    const body = await req.json().catch(() => null) as { confirmation?: unknown } | null;
+    const m = this.meta();
+    if (m.closingAt || m.published) throw new ApiError('This competition has ended.', 409);
+    if (!m.cancelledAt) {
+      const error = cancellationError(m.code, !!m.startedAt, body?.confirmation);
+      if (error) throw new ApiError(error, 409);
+      m.cancelledAt = Date.now();
+      this.kv.put('meta', m);
+    }
+    await this.stopHeats();
+    return json({ room: info(this.meta()) });
   }
 
   private lobbyRoster() {
@@ -319,14 +364,20 @@ export class Campaign extends DurableObject<Env> {
         const player = host ? undefined : this.kv.get<{token: string; factory: string}>(`player:${url.searchParams.get('room')}:${url.searchParams.get('id')}`);
         if (!host && (!player || player.token !== url.searchParams.get('token'))) throw new ApiError('Invalid credentials.', 403);
         const { rows, final, asOf } = await this.board();
+        const room = info(this.meta());
+        if (room.status === 'cancelled') {
+          const empty = { rows: [], total: 0, final: true, cancelled: true, asOf: room.endedAt };
+          return json(host ? { ...empty, room, final: !room.cancellationPending, serverTime: Date.now() } : empty);
+        }
         if (host) {
-          const room = info(this.meta());
           const enrollments = room.status === 'lobby' ? this.lobbyRoster() : undefined;
           return json({ room, rows, total: rows.length, final, enrollments, asOf, serverTime: Date.now() });
         }
         return json({ rows: rows.slice(0, 10), you: rows.find(r => r.id === player!.factory), total: rows.length, final, asOf });
       }
       if (!host) throw new ApiError('Host key required.', 403);
+      if (path === 'cancel' && req.method === 'POST') return await this.cancel(req);
+      if (m.cancelledAt) throw new ApiError('This competition was cancelled.', 409);
       if (path === 'start' && req.method === 'POST') {
         if (!m.startedAt) {
           if (!m.admitted) throw new ApiError('Enroll at least one player before starting.', 409);
@@ -350,6 +401,7 @@ export class Campaign extends DurableObject<Env> {
       }
       if (path === 'results.csv' && req.method === 'GET') {
         const { rows } = await this.board();
+        if (this.meta().cancelledAt) throw new ApiError('This competition was cancelled.', 409);
         const csv = boardCsv({ ...m.settings, code: m.code, title: m.title, durationSec: m.durationSec }, rows);
         return new Response(csv, { headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="campaign-${m.code}.csv"`, 'cache-control': 'no-store' } });
       }
@@ -363,6 +415,7 @@ export class Campaign extends DurableObject<Env> {
   async alarm() {
     const m = this.meta();
     if (Date.now() >= m.createdAt + RETENTION_MS) { await this.ctx.storage.deleteAll(); return; }
+    if (m.cancelledAt) { await this.stopHeats(); return; }
     if (!m.startedAt || (m.published && m.standingsScheduled && !m.pendingFinal?.length)) {
       await this.ctx.storage.setAlarm(m.createdAt + RETENTION_MS);
       return;

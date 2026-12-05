@@ -47,10 +47,14 @@ export interface RoomMeta {
   expansion?: boolean;
   /** Tier every factory starts at; missing means 1. */
   startTier?: number;
+  /** Highest unlockable tier. Missing allows all tiers. */
+  maxTier?: number;
   /** How the host divided the floors for expansion; missing uses the map's own layout. */
   layout?: ExpansionLayout;
   /** Defect rate of every processing machine; missing (rooms made before it) means no defects. */
   defectRate?: number;
+  /** Credit for materials below zero cash; missing (rooms made before it) means none. */
+  creditLimit?: number;
 }
 
 export interface PlayerRec {
@@ -193,6 +197,7 @@ export class RoomCore {
   /** A member (or the host) marks a team complete, or opens it again. */
   setComplete(teamId: string | null | undefined, complete: boolean): string | null {
     if (!this.teamMode) return 'This is a solo competition.';
+    if (this.meta.status === 'cancelled') return 'This competition was cancelled.';
     if (this.meta.status === 'ended') return 'This competition has ended.';
     const t = teamId ? this.teams.get(teamId) : undefined;
     if (!t) return 'Team not found.';
@@ -223,6 +228,7 @@ export class RoomCore {
   clockTick(now: number): number {
     if (this.meta.frozenAt !== undefined) now = Math.min(now, this.meta.frozenAt);
     if (this.meta.status === 'lobby') return 0;
+    if (this.meta.status === 'cancelled') return this.meta.startedAt ? Math.max(0, this.endTick()) : 0;
     if (this.meta.status === 'ended') return this.endTick();
     return Math.max(0, Math.min(this.durationTicks, Math.floor((now - this.meta.startedAt) / TICK_MS)));
   }
@@ -249,8 +255,10 @@ export class RoomCore {
       lobbyPick: this.teamMode && this.meta.lobbyPick !== false,
       expansion: this.meta.expansion === true,
       startTier: this.meta.startTier ?? 1,
+      maxTier: this.meta.maxTier,
       expansionLayout: this.meta.expansion === true ? this.layout : undefined,
       defectRate: this.meta.defectRate ?? 0,
+      creditLimit: this.meta.creditLimit ?? 0,
       players: forHost
         ? [...this.players.values()].map((p) => ({ id: p.id, name: p.name, online: online.has(p.id), team: p.team ?? null }))
         : undefined,
@@ -275,6 +283,7 @@ export class RoomCore {
   }
 
   join(rawName: string, now: number, teamCode = ''): { ok: true; player: PlayerRec } | { ok: false; error: string } {
+    if (this.meta.status === 'cancelled') return { ok: false, error: 'This competition was cancelled.' };
     if (this.meta.status === 'ended') return { ok: false, error: 'This competition has ended.' };
     if (this.players.size >= this.capacity) return { ok: false, error: 'This room is full.' };
     const base = validName(rawName);
@@ -372,7 +381,13 @@ export class RoomCore {
 
   private newFactory(id: string, now: number) {
     const map = withExpansion(MAPS[this.meta.mapId], this.layout);
-    const s = startAtTier(createGame(map, this.meta.seed, { openMap: this.meta.expansion !== true, defectRate: this.meta.defectRate ?? 0 }), DEFAULT_DATA, this.meta.startTier ?? 1);
+    const s = createGame(map, this.meta.seed, {
+      openMap: this.meta.expansion !== true,
+      defectRate: this.meta.defectRate ?? 0,
+      creditLimit: this.meta.creditLimit ?? 0,
+      maxTier: this.meta.maxTier,
+    });
+    startAtTier(s, data, this.meta.startTier ?? 1);
     // A late joiner starts with an empty factory at the current room time.
     s.tick = this.clockTick(now);
     this.states.set(id, s);
@@ -404,6 +419,7 @@ export class RoomCore {
 
   /** Simulate one factory up to a tick (never past the end of the competition). */
   advance(id: string, tick: number) {
+    if (this.meta.status === 'cancelled') return;
     const s = this.states.get(id);
     if (!s) return;
     const limit = this.meta.status === 'ended' ? this.endTick() : this.durationTicks;
@@ -445,8 +461,14 @@ export class RoomCore {
     return r.ok ? { ok: true, tick: s.tick, factory: id } : { ok: false, error: r.error, tick: s.tick };
   }
 
+  cancel(now: number) {
+    if (this.meta.status === 'cancelled') return;
+    this.meta.status = 'cancelled';
+    this.meta.endedAt = now;
+  }
+
   end(now: number) {
-    if (this.meta.status === 'ended') return;
+    if (this.meta.status === 'ended' || this.meta.status === 'cancelled') return;
     if (this.meta.status === 'lobby') this.meta.startedAt = now;
     this.meta.status = 'ended';
     this.meta.endedAt = Math.min(now, this.meta.startedAt + this.meta.durationSec * 1000);

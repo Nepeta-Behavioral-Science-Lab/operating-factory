@@ -1,6 +1,6 @@
 # Factory Ops
 
-[Play the live demo](https://omfactory.managist.today/) · [繁體中文](README.zh-TW.md)
+<a href="https://omfactory.managist.today/" target="_blank" rel="noopener noreferrer">Play the live demo</a> (Ctrl-click or ⌘-click for a new tab) · [繁體中文](README.zh-TW.md)
 
 Factory Ops is a browser game for teaching operations management. Students lay out machines and conveyors, then watch how a change at one workstation affects throughput, work in progress, lead time, and profit. The interface and lessons are available in English and Traditional Chinese.
 
@@ -9,6 +9,10 @@ Factory Ops is a browser game for teaching operations management. Students lay o
 | Practice path | Work through seven guided challenges, from finding a bottleneck to shipping defect-free goods. Instructors can preview all levels by adding `?all` to the game URL. | Browser |
 | Free play | Build a factory at your own pace. Progress is saved in the browser. Use **Export save** to move a factory to another device. | Browser |
 | Competition | Host a timed room for individuals or teams. Rank factories by net worth or give them a delivery target. Share a join code or QR code and export the results as CSV. Large-event campaigns combine standings across rooms. | Cloudflare Worker and Durable Objects |
+
+The main menu opens separate screens for joining, hosting, and practice. On the host dashboard, **Cancel competition** closes the old join code and discards the standings. Cancelling removes the QR code and room number from the dashboard. The menu enables **Open dashboard** only for a saved competition that still exists and has not been cancelled. After Start, the host must type the full competition code. **Edit settings and create replacement** copies the settings into a new setup with a new join code.
+
+In Free Play and Competition, **Start tier** sets the starting cash and research. **Max tier** sets the highest tier players can unlock. Set both to Tier 2 for an electronics run where Floor 3 stays closed. Floor 1 remains available to supply parts.
 
 For lesson planning, the [production capacity table](docs/120226-v03-production-capacity.md) gives gross output and expected good units per minute for each machine and upgrade level.
 

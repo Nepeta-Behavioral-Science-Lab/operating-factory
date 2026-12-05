@@ -138,10 +138,82 @@ describe('host mission setup', () => {
     expect(response.status).toBe(200);
     const { code } = await response.json();
     const preview = await worker.fetch(new Request(`https://room.test/api/rooms/${code}/info`), env);
-    expect(await preview.json()).toEqual({ title: 'Steel order', durationSec: 1200, mission });
+    expect(await preview.json()).toEqual({ title: 'Steel order', durationSec: 1200, mission, startTier: 1, maxTier: 3 });
   });
 });
 
+
+describe('host tier setup', () => {
+  it.each(['rooms', 'campaigns'])('validates and forwards the tier range for %s', async route => {
+    const init = vi.fn(async () => ({ code: 'test', hostKey: 'test-key' }));
+    const namespace = { idFromName: code => code, get: vi.fn(() => ({ init })) };
+    const env = { ROOM: namespace, CAMPAIGN: namespace };
+    const create = settings => worker.fetch(new Request('https://room.test/api/' + route, {
+      method: 'POST', body: JSON.stringify({ title: 'Electronics class', durationMin: 20, ...settings }),
+    }), env);
+    for (const settings of [
+      { maxTier: 0 }, { maxTier: 4 }, { maxTier: 1.5 }, { maxTier: '2' },
+      { startTier: 3, maxTier: 2 }, { maxTier: 2, mission: { item: 'e_car', quantity: 1 } },
+    ]) {
+      expect((await create(settings)).status).toBe(400);
+    }
+    expect(namespace.get).not.toHaveBeenCalled();
+
+    const mission = { item: 'desk_fan', quantity: 1 };
+    expect((await create({ startTier: 2, maxTier: 2, mission })).status).toBe(200);
+    expect(init.mock.calls[0][3]).toMatchObject({ startTier: 2, maxTier: 2, mission });
+  });
+});
+
+describe('competition cancellation', () => {
+  it('checks confirmation against current status, stops players and preserves cancellation after restart', async () => {
+    const ctx = context();
+    const room = new Room(ctx);
+    const { hostKey } = await room.init('ABC234', 'Class', 600);
+    const id = await join(room, 'Sam', '');
+    const player = { deserializeAttachment: () => ({ role: 'player', id }), send: vi.fn() };
+    const host = { deserializeAttachment: () => ({ role: 'host' }), send: vi.fn() };
+    ctx.getWebSockets = role => role === 'player' ? [player] : role === 'host' ? [host] : [player, host];
+    const cancel = (worker, key, confirmation) => worker.fetch(new Request('https://room.test/api/rooms/ABC234/cancel?key=' + key, {
+      method: 'POST', body: JSON.stringify({ confirmation }),
+    }));
+    expect((await cancel(room, 'wrong', true)).status).toBe(403);
+    await room.webSocketMessage(host, JSON.stringify({ t: 'start' }));
+    expect((await cancel(room, hostKey, true)).status).toBe(409);
+    expect((await cancel(room, hostKey, 'WRONG1')).status).toBe(409);
+    expect((await (await cancel(room, hostKey, 'ABC234')).json()).room.status).toBe('cancelled');
+    expect(player.send.mock.calls.map(([raw]) => JSON.parse(raw))).toContainEqual(
+      expect.objectContaining({ t: 'room', room: expect.objectContaining({ status: 'cancelled' }) }),
+    );
+
+    const restored = new Room(ctx);
+    await restored.webSocketMessage(host, JSON.stringify({ t: 'end' }));
+    await restored.webSocketMessage(player, JSON.stringify({ t: 'act', seq: 3 }));
+    expect(JSON.parse(player.send.mock.lastCall[0])).toMatchObject({ t: 'ack', seq: 3, ok: false });
+    expect((await ctx.storage.get('meta')).status).toBe('cancelled');
+    expect((await restored.fetch(new Request('https://room.test/results.csv?key=' + hostKey))).status).toBe(409);
+    expect((await restored.fetch(new Request('https://room.test/join', {
+      method: 'POST', body: JSON.stringify({ name: 'Another' }),
+    }))).status).toBe(400);
+    expect((await cancel(restored, hostKey, 'ABC234')).status).toBe(200);
+  });
+
+  it('keeps a cancelled campaign heat stopped when clock and standings updates arrive late', async () => {
+    const ctx = context();
+    const heat = new Room(ctx);
+    await heat.campaignInit('ABC234', 'CABCDEF', 'Campaign', 600, {}, 123);
+    const student = await heat.campaignJoin('CABCDEF', 'ticket', 'Sam', null);
+    await heat.campaignCancel('CABCDEF', Date.now());
+    const restored = new Room(ctx);
+    await restored.campaignClock('CABCDEF', Date.now(), Date.now() + 1000);
+    await restored.campaignStandings({ code: 'CABCDEF', asOf: Date.now(), final: true, top: [], total: 0, own: [] });
+    expect(await ctx.storage.get('standings')).toBeUndefined();
+    expect(await restored.campaignJoin('CABCDEF', 'ticket', 'Sam', null)).toMatchObject({ error: 'This competition was cancelled.' });
+    expect(await restored.campaignBoard('CABCDEF')).toEqual([]);
+    expect((await ctx.storage.get('meta')).status).toBe('cancelled');
+    expect(await ctx.storage.get('s:' + student.playerId)).toBeUndefined();
+  });
+});
 
 describe('campaign room checkpoints', () => {
   it.each([true, false])('restores the global final and only sends the authenticated factory row (teams=%s)', async teams => {

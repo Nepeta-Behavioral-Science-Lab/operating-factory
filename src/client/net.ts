@@ -3,6 +3,10 @@
 import qrcode from 'qrcode-generator';
 import type { ClientMsg, ServerMsg } from '../shared/protocol';
 
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   let res: Response;
   try {
@@ -15,7 +19,7 @@ export async function api<T>(path: string, body?: unknown): Promise<T> {
     throw new Error('network');
   }
   const data = (await res.json().catch(() => ({}))) as T & { error?: string };
-  if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+  if (!res.ok) throw new ApiError(data.error ?? `HTTP ${res.status}`, res.status);
   return data;
 }
 
@@ -125,7 +129,7 @@ export interface HostSeat {
 }
 
 const SEAT_KEY = 'factory-ops-seat';
-const HOST_KEY = 'factory-ops-host';
+export const HOST_KEY = 'factory-ops-host';
 
 function read<T>(key: string): T | null {
   try {
@@ -149,3 +153,9 @@ export const loadSeat = () => read<PlayerSeat>(SEAT_KEY);
 export const saveSeat = (s: PlayerSeat | null) => write(SEAT_KEY, s);
 export const loadHost = () => read<HostSeat>(HOST_KEY);
 export const saveHost = (s: HostSeat | null) => write(HOST_KEY, s);
+
+/** Another tab may already have saved the replacement competition. */
+export function forgetHost(seat: HostSeat) {
+  const saved = loadHost();
+  if (saved?.code === seat.code && saved.hostKey === seat.hostKey) saveHost(null);
+}

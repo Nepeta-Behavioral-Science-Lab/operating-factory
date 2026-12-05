@@ -2,7 +2,8 @@ import {
   DEFAULT_DATA, DX, DY, LEVELS, MAX_BUFFER, STARTER_MAP, FREE_MAPS, applyAction, canBuild, createGame, createLevelGame, deserialize,
   ROUTE_MODES, zonePrice, portMask, portSlots, dimsOf, entityCells, entityFront, footprint, hasOutputSides, outputDirs, outputPorts, sideCell, getEntity, goalStatus, inputCap, isUnlocked, kpis, machineSpeed,
   MAX_SELL_AREA, CELL_PRICE, ESCALATION, EXPANSION_PRESETS, FIT_OUT_CELLS, MAX_AREAS, withExpansion, zoneFloor, extractorCapacity, UNDO_SELL_TICKS, newProgress, rebuildOccupancy, refundOf, serialize, step, updateLevel, upgradeCost, labRates, milestoneProgress, bomTotals, cycleSeconds, machineFor, recipeFor, floorOpen, purchasable, purchasePrice, startAtTier, maxStartTier,
-  DEFECT_RATE_CHOICES, DEFAULT_DEFECT_RATE, SIX_SIGMA_RATE, SIX_SIGMA_RP, defectRateOf, productionRates, marketQuote, extractorSource,
+  CREDIT_LIMIT_CHOICES, DEFAULT_CREDIT_LIMIT, creditLeft, creditLimitOf,
+  tierAllowed, milestoneTier, researchTier, DEFECT_RATE_CHOICES, DEFAULT_DEFECT_RATE, SIX_SIGMA_RATE, SIX_SIGMA_RP, defectRateOf, productionRates, marketQuote, extractorSource,
   type Action, type Dir, type Entity, type ExpansionLayout, type MapDef, type FloorState, type GameState, type LevelDef, type LevelProgress, type MachineDef,
 } from '../engine';
 import { beltTile, beltItemPosition, cornerSide, DIAGONAL_IN, DIAGONAL_OUT, BELT_RAIL_HALF_WIDTH, BELT_PAPER_HALF_WIDTH, type BeltBends, type BeltTile, type MachineBeltCurve } from './belt-art';
@@ -14,7 +15,7 @@ import {
   type BoardRow, type CreateRoomResponse, type DeliveryMission, type JoinResponse, type RoomInfo, type ServerMsg, type TeamInfo,
 } from '../shared/protocol';
 import {
-  Net, api, loadHost, loadSeat, qrSvg, saveHost, saveSeat, wsUrl,
+  Net, api, ApiError, HOST_KEY, forgetHost, loadHost, loadSeat, qrSvg, saveHost, saveSeat, wsUrl,
   type HostSeat, type NetStatus, type PlayerSeat,
 } from './net';
 import {
@@ -22,6 +23,7 @@ import {
 } from './i18n';
 
 const data = DEFAULT_DATA;
+const highestTier = maxStartTier(STARTER_MAP, data);
 const SAVE_KEY = 'factory-ops-save-v2';
 const OLD_SAVE_KEY = 'factory-ops-save-v1';
 const STARS_KEY = 'factory-ops-stars-v1';
@@ -256,14 +258,14 @@ function viewBand(): FloorState {
 
 function listedMachines() {
   return Object.values(data.machines).filter((d) => (d.floor === undefined || d.floor === viewFloor)
-    && (d.kind !== 'elevator' || game.floors.some((f) => f.id === viewFloor + (d.lift ?? 1)))
+    && (d.kind !== 'elevator' || buildFloors().some((f) => f.id === viewFloor + (d.lift ?? 1)))
     && (d.kind !== 'purchaser' || purchasable(data, viewFloor).length > 0)
     && (!game.rules.allowed || game.rules.allowed.includes(d.id)));
 }
 
 /** Show another floor. */
 function setViewFloor(id: number) {
-  if (!game.floors.some((f) => f.id === id) || id === viewFloor) return;
+  if (!buildFloors().some((f) => f.id === id) || id === viewFloor) return;
   viewFloor = id;
   selected = null;
   selectedZone = null;
@@ -292,7 +294,7 @@ function tabMachines() {
 }
 
 function buildFloors() {
-  return game.floors;
+  return game.floors.filter((f) => tierAllowed(game, f.id));
 }
 
 function switchTab(step: number) {
@@ -409,8 +411,26 @@ function renderPalette() {
       ${i < 9 ? `<kbd>${i + 1}</kbd>` : ''}${swatchHtml(d.id, 34)}<span class="tile-name">${name}</span>${meta}</button>`;
   }).join('');
   paletteEl.innerHTML = `${floorBar}${tabBar}<div class="build-grid">${tiles}</div>`;
+  fitTileNames();
   sellToolEl.classList.toggle('active', sellMode);
   sellToolEl.setAttribute('aria-pressed', String(sellMode));
+}
+
+/**
+ * Shrink a Build tile's name until its longest word fits on one line ("Purchasing", "Electronics"),
+ * so that names never break inside a word. Only a name still too wide at the smallest size may break.
+ */
+function fitTileNames() {
+  for (const el of Array.from(paletteEl.querySelectorAll<HTMLElement>('.tile-name'))) {
+    el.style.fontSize = '';
+    el.classList.remove('squeezed');
+    let size = parseFloat(getComputedStyle(el).fontSize) || 12;
+    while (el.scrollWidth > el.clientWidth && size > 9) {
+      size -= 0.5;
+      el.style.fontSize = `${size}px`;
+    }
+    if (el.scrollWidth > el.clientWidth) el.classList.add('squeezed');
+  }
 }
 
 function setSellMode(on: boolean) {
@@ -559,6 +579,28 @@ function noticeReturns() {
   toast(`${t('returnToast').replace('{cost}', money(-cost))} ${t(canInspect ? 'returnHintPlace' : 'returnHintResearch')}`, 6000);
 }
 
+const cashAlertEl = $('#cash-alert');
+/**
+ * When cash runs out, extractors and purchasing docks buy materials on credit up to the game's
+ * credit limit; past it they stop, while running costs keep drawing cash down, so production never
+ * restarts by itself. The board says how much credit is left, that the game can be paused to
+ * think, and that selling spare machines brings cash back.
+ */
+function renderCashAlert(waiting: number) {
+  const show = gameShown && game.cash <= 0 && (game.cash < 0 || waiting > 0);
+  cashAlertEl.hidden = !show;
+  if (!show) return;
+  const limit = creditLimitOf(game);
+  const left = creditLeft(game);
+  const onCredit = limit > 0 && waiting === 0 && left > 0;
+  const pause = mode.kind === 'compete' ? t('cashPauseCompete') : speed === 0 ? t('cashPaused') : t('cashPause');
+  const title = onCredit ? t('cashCreditTitle') : t(limit > 0 ? 'cashCreditGoneTitle' : 'cashOutTitle');
+  const body = onCredit
+    ? t('cashCreditBody').replace('{left}', money(left)).replace('{limit}', money(limit))
+    : t('cashOutBody').replace('{n}', String(waiting));
+  setHtml(cashAlertEl, `<strong>${title}</strong> ${esc(body)} ${esc(pause)} ${esc(t('cashSellHint'))}`);
+}
+
 function renderPanels(force = false) {
   const now = performance.now();
   if (!force && now - lastPanelUpdate < 250) return;
@@ -579,6 +621,7 @@ function renderPanels(force = false) {
     if (hasFacing(e.type) || kind === 'seller') continue;
     counts.set(e.status, (counts.get(e.status) ?? 0) + 1);
   }
+  renderCashAlert(counts.get('noCash') ?? 0);
   const statusOrder: Entity['status'][] = ['broken', 'blocked', 'noCash', 'starved', 'working', 'idle'];
   const statuses = statusOrder.filter(status => counts.has(status)).map(status =>
     `<span class="kpi-state status-${status}">${esc(statusName(status))} <b>${counts.get(status)}</b></span>`
@@ -590,6 +633,9 @@ function renderPanels(force = false) {
     ...(game.stats.purchaseCost > 0 ? [[t('purchaseCost'), money(game.stats.purchaseCost)] as [string, string]] : []),
     [t('operatingProfit'), signed(k.operatingProfit)],
     [t('profit'), signed(k.profit)],
+    ...(creditLimitOf(game) > 0
+      ? [[t('creditKpi'), `<span class="${game.cash < 0 ? 'neg' : ''}">${esc(t('creditLeftOf').replace('{left}', money(creditLeft(game))).replace('{limit}', money(creditLimitOf(game))))}</span>`] as [string, string]]
+      : []),
   ];
   const discountedItems = new Set(game.stats.recentSales.filter(sale => sale.full === false).map(sale => sale.item));
   if (discountedItems.size) {
@@ -1198,19 +1244,12 @@ sellBarEl.addEventListener('click', (ev) => {
 
 let researchKey = '';
 
-/** Tier of a research: the floor its milestone opens, else the highest tier it requires. */
-function researchTier(id: string): number {
-  const r = data.research[id];
-  const own = r.milestone ? data.floors.find((f) => f.milestone === r.milestone)?.id ?? 1 : 1;
-  return Math.max(own, ...r.requires.map(researchTier));
-}
-
 type ResearchState = 'done' | 'ready' | 'short' | 'locked';
 function researchState(id: string): ResearchState {
   const r = data.research[id];
   if (game.researched.includes(id)) return 'done';
   const reached = !r.milestone || game.milestones.includes(r.milestone);
-  if (!reached || !r.requires.every((q) => game.researched.includes(q))) return 'locked';
+  if (!tierAllowed(game, researchTier(data, id)) || !reached || !r.requires.every((q) => game.researched.includes(q))) return 'locked';
   return game.rp >= r.cost ? 'ready' : 'short';
 }
 
@@ -1280,15 +1319,15 @@ function milestoneUnlocksHtml(id: string, got: boolean): string {
 
 function renderResearch() {
   if (!researchOpen) return;
-  const open = Object.keys(data.milestones).filter((id) => !game.milestones.includes(id));
-  const key = `${getLang()}|${Math.floor(game.rp)}|${game.researched.join(',')}|${game.milestones.join(',')}|${open.map(milestoneValue).join(',')}|${labRpPerMin()}`;
+  const msIds = Object.keys(data.milestones).filter((id) => tierAllowed(game, milestoneTier(data, id)));
+  const open = msIds.filter((id) => !game.milestones.includes(id));
+  const key = `${getLang()}|${game.rules.maxTier}|${Math.floor(game.rp)}|${game.researched.join(',')}|${game.milestones.join(',')}|${open.map(milestoneValue).join(',')}|${labRpPerMin()}`;
   if (key === researchKey) {
     if (researchInfo?.startsWith('i:')) refreshMarket(researchEl, researchInfo.slice(2));
     return;
   }
   researchKey = key;
-  // Every milestone stays listed: reached ones are marked achieved and keep what they unlocked.
-  const msIds = Object.keys(data.milestones);
+  // Keep reached milestones visible so players can see what they unlocked.
   const goals = msIds.map((id) => {
     const got = game.milestones.includes(id);
     const p = milestoneProgress(game, data, id);
@@ -1300,7 +1339,8 @@ function renderResearch() {
   const msDone = msIds.filter((id) => game.milestones.includes(id)).length;
   const tiers = new Map<number, string[]>();
   for (const id of Object.keys(data.research)) {
-    const tier = researchTier(id);
+    const tier = researchTier(data, id);
+    if (!tierAllowed(game, tier)) continue;
     tiers.set(tier, [...(tiers.get(tier) ?? []), id]);
   }
   const label: Record<ResearchState, string> = { done: `✓ ${t('done')}`, ready: t('researchReady'), short: t('researchShort'), locked: t('researchLocked') };
@@ -1465,7 +1505,7 @@ function itemLock(item: string): string | undefined {
 }
 
 function prodProducts(): string[] {
-  return Object.values(data.items).filter((i) => i.kind === 'product').map((i) => i.id);
+  return Object.values(data.items).filter((i) => i.kind === 'product' && tierAllowed(game, i.tier ?? 1)).map((i) => i.id);
 }
 
 function setProdOpen(open: boolean) {
@@ -1476,7 +1516,8 @@ function setProdOpen(open: boolean) {
   if (prodOpen) {
     if (researchOpen) setResearchOpen(false);
     editingOutput = false;
-    if (!prodItem) prodItem = prodProducts().find((id) => !itemLock(id)) ?? prodProducts()[0];
+    const products = prodProducts();
+    if (!prodItem || !products.includes(prodItem)) prodItem = products.find((id) => !itemLock(id)) ?? products[0];
     prodKey = '';
     renderProd();
     prodEl.querySelector<HTMLButtonElement>('.research-close')?.focus();
@@ -1504,7 +1545,7 @@ function prodNodeHtml(item: string, qty: number | null, depth: number): string {
 
 function renderProd() {
   if (!prodOpen || !prodItem) return;
-  const key = `${getLang()}|${game.researched.join(',')}|${prodItem}`;
+  const key = `${getLang()}|${game.rules.maxTier}|${game.researched.join(',')}|${prodItem}`;
   if (key === prodKey) {
     refreshMarket(prodEl, prodItem);
     return;
@@ -2874,7 +2915,7 @@ canvas.addEventListener('pointerleave', (ev) => {
 });
 
 window.addEventListener('keydown', (ev) => {
-  if (catchUpDialog.open) return;
+  if (catchUpDialog.open || document.querySelector('.cancel-competition-dialog[open]')) return;
   if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLSelectElement) return;
   // Let Space activate focused buttons and disclosures before applying the pause shortcut.
   if (ev.key === ' ' && ev.target instanceof Element && ev.target.matches('.controls-guide summary, #inspector summary, #inspector button, #machine-quick button')) return;
@@ -3014,17 +3055,20 @@ function startLevel(level: LevelDef) {
 /** The locked floor area the player clicked, shown in the inspector. */
 let selectedZone: string | null = null;
 
-/** Map and start tier chosen for the next new free game. */
+/** Setup choices for the next new free game. */
 let pendingMap = STARTER_MAP;
 let pendingTier = 1;
+let pendingMaxTier = highestTier;
 let pendingDefectRate: number = DEFAULT_DEFECT_RATE;
+let pendingCreditLimit: number = DEFAULT_CREDIT_LIMIT;
 
 function startFree(fresh: boolean) {
   leaveCompete();
   mode = { kind: 'free' };
   const saved = fresh ? null : loadSave();
   freeClock.reset();
-  game = saved ?? startAtTier(createGame(pendingMap, 1, { defectRate: pendingDefectRate }), data, Math.min(pendingTier, maxStartTier(pendingMap, data)));
+  const maxTier = Math.min(pendingMaxTier, maxStartTier(pendingMap, data));
+  game = saved ?? startAtTier(createGame(pendingMap, 1, { defectRate: pendingDefectRate, creditLimit: pendingCreditLimit, maxTier }), data, Math.min(pendingTier, maxTier));
   closeOverlay();
   setSpeed(1);
   resetView();
@@ -3051,26 +3095,6 @@ function openOverlay(html: string, wide = false) {
   overlayEl.hidden = false;
 }
 
-const PRACTICE_FOLD_KEY = 'factory-ops-practice-folded';
-
-/** Whether the player folded the practice section last time; null if they never chose. */
-function practiceFolded(): boolean | null {
-  try {
-    const v = localStorage.getItem(PRACTICE_FOLD_KEY);
-    return v === null ? null : v === '1';
-  } catch {
-    return null;
-  }
-}
-
-function setPracticeFolded(folded: boolean) {
-  try {
-    localStorage.setItem(PRACTICE_FOLD_KEY, folded ? '1' : '0');
-  } catch {
-    // Storage may be blocked; the section just opens by its default next time.
-  }
-}
-
 /** The game in progress, at the top of the menu: restart it or end it. */
 function currentGameHtml(): string {
   if (mode.kind === 'compete') {
@@ -3079,7 +3103,8 @@ function currentGameHtml(): string {
       <div class="actions"><button data-menu="leave-comp">${t('leaveComp')}</button></div></section>`;
   }
   const what = mode.kind === 'level' ? `${t('practicePath')} · ${mode.level.number} ${esc(loc(mode.level.title))}` : `${t('freePlay')} · ${esc(mapNameOf(game.mapId))}`;
-  return `<section class="game-now"><div><strong>${what}</strong><p class="muted small">${t('elapsed')} ${clock(game.tick / data.tickRate)}</p></div>
+  const range = mode.kind === 'free' ? ` · ${esc(tierRangeText(game.rules.startTier, game.rules.maxTier))}` : '';
+  return `<section class="game-now"><div><strong>${what}</strong><p class="muted small">${t('elapsed')} ${clock(game.tick / data.tickRate)}${range}</p></div>
     <div class="actions"><button data-menu="ask-restart">${t('restartGame')}</button>
       <button data-menu="ask-end" class="danger">${t('endGame')}</button></div></section>`;
 }
@@ -3123,8 +3148,67 @@ function showFreeSummary() {
 }
 
 function showMenu() {
-  // Save only a game that has been played; opening the menu at start-up must not create a save.
+  // Save only a game that has been played.
   if (gameShown) save();
+  const savedFactory = hasSave();
+  openOverlay(`
+    <header class="modal-head menu-masthead"><div><h1>${t('title')}</h1><p class="muted">${t('subtitle')}</p></div>
+      <div class="actions">${gameShown ? `<button data-menu="resume" class="primary">${t('backToGame')} <kbd>Esc</kbd></button>` : ''}
+      <button data-menu="lang">${getLang() === 'en' ? '中文' : 'English'}</button></div></header>
+    ${gameShown ? currentGameHtml() : ''}
+    <div class="mode-grid">
+      ${menuCard('free', 'freePlay', 'freePlayIntro', 'assembly_bench',
+        `${savedFactory ? `<button data-menu="continue" class="mode-primary">${t('continueFree')}</button>` : ''}
+         <button data-menu="new"${savedFactory ? '' : ' class="mode-primary"'}>${t('newGame')}</button>`)}
+      ${menuCard('join', 'joinComp', 'joinGameIntro', 'sales_dock',
+        `<button data-menu="join-game" class="mode-primary">${t('join')}</button>`)}
+      ${menuCard('host', 'hostComp', 'hostGameIntro', 'final_line',
+        `<button data-menu="host-game" class="mode-primary">${t('openHostSetup')}</button>
+         <button data-menu="dashboard" disabled>${t('openDashboard')}</button>`)}
+      ${menuCard('practice', 'practicePath', 'practiceIntro', 'research_lab',
+        `<button data-menu="practice" class="mode-primary">${t('openPractice')}</button>`)}
+    </div>
+    <footer class="menu-credit"><span>Nepeta Behavioral Science Lab (2026)</span>
+      <a href="https://github.com/Nepeta-Behavioral-Science-Lab/operating-factory-game" target="_blank" rel="noopener noreferrer">${t('viewSource')}</a></footer>`);
+  overlayKind = 'menu';
+  void checkDashboard();
+}
+
+function menuCard(mode: string, heading: string, description: string, machine: string, actions: string) {
+  return `<section class="mode-card mode-${mode}">
+    <div class="mode-copy"><h2>${t(heading)}</h2><p>${t(description)}</p></div>
+    <div class="mode-art" aria-hidden="true">${machineIconHtml(machine, 80)}</div>
+    <div class="actions">${actions}</div></section>`;
+}
+
+// Re-check saved sessions when returning to the menu, switching tabs, and before opening one.
+let dashboardCheck = 0;
+async function checkDashboard(open = false) {
+  const button = overlayEl.querySelector<HTMLButtonElement>('button[data-menu="dashboard"]');
+  if (!button) return;
+  const check = ++dashboardCheck;
+  const host = loadHost();
+  button.disabled = true;
+  if (!host) return;
+  try {
+    const room = await api<{ title: string; status?: RoomInfo['status'] }>(`${competitionPath(host.code)}/info`);
+    if (!button.isConnected || check !== dashboardCheck || typeof room.title !== 'string') return;
+    if (room.status === 'cancelled') return forgetHost(host);
+    const saved = loadHost();
+    if (saved?.code !== host.code || saved.hostKey !== host.hostKey) return;
+    button.disabled = false;
+    if (open) openHost(host);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) forgetHost(host);
+  }
+}
+window.addEventListener('storage', event => {
+  if (event.key === HOST_KEY || event.key === null) void checkDashboard();
+});
+window.addEventListener('focus', () => void checkDashboard());
+window.addEventListener('online', () => void checkDashboard());
+
+function showPracticeMenu() {
   const stars = loadStars();
   const total = LEVELS.reduce((n, l) => n + (stars[l.id] ?? 0), 0);
   const cards = LEVELS.map((l, i) => {
@@ -3137,32 +3221,9 @@ function showMenu() {
       <div class="level-side">${starsHtml(stars[l.id] ?? 0)}
         <button data-level="${i}" ${open ? '' : `disabled title="${t('locked')}"`}>${t('start')}</button></div></li>`;
   }).join('');
-  // Practice is for the first sessions: it is folded, except for a player with no stars yet
-  // (or one who opened it last time).
-  const next = LEVELS.findIndex((l, i) => levelOpen(i, stars) && !(stars[l.id] ?? 0));
-  const nextLine = next >= 0 ? ` · ${t('nextLevel')}: ${LEVELS[next].number} ${esc(loc(LEVELS[next].title))}` : '';
-  const savedFactory = hasSave();
-  const practiceOpen = practiceFolded() === null ? total === 0 : !practiceFolded();
-  openOverlay(`
-    <header class="modal-head menu-masthead"><div><h1>${t('title')}</h1><p class="muted">${t('subtitle')}</p></div>
-      <div class="menu-line-art" aria-hidden="true">${machineIconHtml('extractor', 50)}${machineIconHtml('melter', 50)}${machineIconHtml('roller', 50)}</div>
-      <div class="actions">${gameShown ? `<button data-menu="resume" class="primary">${t('backToGame')} <kbd>Esc</kbd></button>` : ''}
-      <button data-menu="lang">${getLang() === 'en' ? '中文' : 'English'}</button></div></header>
-    ${gameShown ? currentGameHtml() : ''}
-    <section class="free-card first"><div><h2>${t('freePlay')}</h2><p class="muted">${t('freePlayIntro')}</p></div>
-      <div class="actions">${savedFactory ? `<button data-menu="continue" class="primary">${t('continueFree')}</button>` : ''}
-      <button data-menu="new"${savedFactory ? '' : ' class="primary"'}>${t('newGame')}</button></div></section>
-    ${competitionSection()}
-    <details class="practice" ${practiceOpen ? 'open' : ''}>
-      <summary><strong>${t('practicePath')}</strong> <span class="muted">${starsHtml(Math.min(3, Math.round(total / LEVELS.length)))} ${total} / ${LEVELS.length * 3}${nextLine}</span></summary>
-      <p class="muted">${t('practiceIntro')}</p><ol class="level-list">${cards}</ol></details>
-    <footer class="menu-credit">Nepeta Behavioral Science Lab (2026)</footer>`);
-  const joinForm = overlayEl.querySelector<HTMLFormElement>('form[data-form="join"]');
-  if (joinForm) void previewRoom(joinForm);
-  // Remember only the player's own choice (a "toggle" event also fires when the menu opens).
-  const practice = overlayEl.querySelector<HTMLDetailsElement>('details.practice');
-  practice?.querySelector('summary')?.addEventListener('click', () => setPracticeFolded(practice.open));
-  overlayKind = 'menu';
+  openOverlay(`<header class="modal-head"><h1>${t('practicePath')}</h1><button data-menu="menu">${t('backToMenu')}</button></header>
+    <p class="muted">${t('practiceIntro')} · ★ ${total} / ${LEVELS.length * 3}</p><ol class="level-list">${cards}</ol>`);
+  overlayKind = 'confirmNew';
 }
 
 /** A small picture of a map: floor, walls, pillars and deposits. */
@@ -3194,10 +3255,14 @@ function showMapChooser() {
       <span class="muted small">${f.map.width} × ${f.map.height} · ${t('startCash')} ${money(tierCash(f.map.startCash))} · ${t('areasPerFloor').replace('{n}', String(f.map.expansion?.areas ?? 0))} · ${t('difficulty')} <span class="stars">${DIFFICULTY_STARS(f.difficulty)}</span></span></div>
     <button data-map="${f.map.id}" class="primary">${t('start')}</button></li>`).join('');
   const defects = DEFECT_RATE_CHOICES.map((r) => `<button data-defect-rate="${r}" class="${r === pendingDefectRate ? 'active' : ''}" aria-pressed="${r === pendingDefectRate}">${pct(r)}</button>`).join('');
-  const tiers = data.startTiers.map((x) => `<button data-tier="${x.tier}" class="${x.tier === pendingTier ? 'active' : ''}" aria-pressed="${x.tier === pendingTier}">${esc(tierName(x.tier))}</button>`).join('');
+  const credits = CREDIT_LIMIT_CHOICES.map((c) => `<button data-credit-limit="${c}" class="${c === pendingCreditLimit ? 'active' : ''}" aria-pressed="${c === pendingCreditLimit}">${c > 0 ? money(c) : t('creditOff')}</button>`).join('');
+  const tiers = data.startTiers.map(({ tier }) => `<button data-tier="${tier}" class="${tier === pendingTier ? 'active' : ''}" aria-pressed="${tier === pendingTier}" ${tier > pendingMaxTier ? 'disabled' : ''}>${esc(tierName(tier))}</button>`).join('');
+  const maxTiers = data.startTiers.map(({ tier }) => `<button data-max-tier="${tier}" class="${tier === pendingMaxTier ? 'active' : ''}" aria-pressed="${tier === pendingMaxTier}" ${tier < pendingTier ? 'disabled' : ''}>${esc(tierName(tier))}</button>`).join('');
   openOverlay(`<header class="modal-head"><h2>${t('chooseMap')}</h2><button data-menu="menu">${t('back')} <kbd>Esc</kbd></button></header>
-    <div class="field tier-pick">${t('startTier')} <div class="seg">${tiers}</div><p class="muted small">${esc(tierAbout(pendingTier))}</p></div>
+    <div class="field tier-pick">${t('startTier')} <div class="seg" role="group" aria-label="${t('startTier')}">${tiers}</div><p class="muted small">${esc(tierAbout(pendingTier))}</p></div>
+    <div class="field tier-pick">${t('maxTier')} <div class="seg" role="group" aria-label="${t('maxTier')}">${maxTiers}</div><p class="muted small">${t('maxTierInfo')}</p></div>
     <div class="field tier-pick">${t('defectRate')} <div class="seg">${defects}</div><p class="muted small">${esc(t('defectRateInfo'))}</p></div>
+    <div class="field tier-pick">${t('creditLimit')} <div class="seg">${credits}</div><p class="muted small">${esc(t('creditLimitInfo'))}</p></div>
     <ul class="level-list">${cards}</ul>`, true);
   overlayKind = 'confirmNew';
 }
@@ -3333,12 +3398,8 @@ overlayEl.addEventListener('input', (ev) => {
   const form = target.form;
   if (form?.dataset.form === 'join' && target.name === 'code') void previewRoom(form);
   if (form?.dataset.form !== 'host') return;
-  if (target.name === 'scoring') {
-    const fields = form.querySelector<HTMLFieldSetElement>('[data-mission-fields]')!;
-    fields.hidden = target.value !== 'delivery';
-    fields.disabled = fields.hidden;
-    form.querySelector<HTMLElement>('[data-scoring-rule]')!.textContent = t(fields.hidden ? 'openFactoryRule' : 'deliveryCounting');
-  }
+  if (target.name === 'scoring') updateScoringFields(form);
+  if (target.name === 'startTier' || target.name === 'maxTier') updateTierFields(form);
   updateTeamFields(form);
   updateLayoutFields(form);
 });
@@ -3362,8 +3423,16 @@ overlayEl.addEventListener('click', (ev) => {
     pendingTier = Number(b.dataset.tier);
     return showMapChooser();
   }
+  if (b.dataset.maxTier) {
+    pendingMaxTier = Number(b.dataset.maxTier);
+    return showMapChooser();
+  }
   if (b.dataset.defectRate !== undefined) {
     pendingDefectRate = Number(b.dataset.defectRate);
+    return showMapChooser();
+  }
+  if (b.dataset.creditLimit !== undefined) {
+    pendingCreditLimit = Number(b.dataset.creditLimit);
     return showMapChooser();
   }
   if (b.dataset.map) {
@@ -3377,6 +3446,9 @@ overlayEl.addEventListener('click', (ev) => {
       renderPalette();
       renderPanels(true);
       return showMenu();
+    case 'join-game': return showJoinGame();
+    case 'host-game': return showHostSetup();
+    case 'practice': return showPracticeMenu();
     case 'continue': return startFree(false);
     case 'new': return showMapChooser();
     case 'new-confirm': return startFree(true);
@@ -3387,7 +3459,9 @@ overlayEl.addEventListener('click', (ev) => {
       if (mode.kind === 'level') return startLevel(mode.level);
       pendingMap = FREE_MAPS.find((f) => f.map.id === game.mapId)?.map ?? STARTER_MAP;
       pendingTier = game.rules.startTier ?? 1;
+      pendingMaxTier = game.rules.maxTier ?? highestTier;
       pendingDefectRate = game.rules.defectRate ?? 0;
+      pendingCreditLimit = game.rules.creditLimit ?? 0;
       return startFree(true);
     case 'do-end':
       if (mode.kind === 'level') return showDebrief(true);
@@ -3405,11 +3479,7 @@ overlayEl.addEventListener('click', (ev) => {
       if (seat) startCompete(seat);
       return;
     }
-    case 'dashboard': {
-      const h = loadHost();
-      if (h) openHost(h);
-      return;
-    }
+    case 'dashboard': return void checkDashboard(true);
     case 'host-close':
       closeHost();
       return showMenu();
@@ -3425,6 +3495,19 @@ overlayEl.addEventListener('click', (ev) => {
     }
     case 'host-balance':
       hostView?.net.send({ t: 'balance' });
+      return;
+    case 'host-cancel': {
+      const host = hostView;
+      if (host?.room) showCancelConfirmation(host.seat, host.room, (room) => {
+        if (hostView !== host) return;
+        host.room = room;
+        host.board = null;
+        renderHost();
+      });
+      return;
+    }
+    case 'host-replace':
+      if (hostView?.room?.status === 'cancelled') showHostSetup(hostView.room);
       return;
     case 'host-end':
       if (Date.now() - endArmed < 3000) hostView?.net.send({ t: 'end' });
@@ -3491,7 +3574,7 @@ function competeTargetTick(): number {
 
 function roomTimeLeft(r: RoomInfo, offset = serverOffset): number {
   if (r.status === 'lobby') return r.durationSec;
-  if (r.status === 'ended') return 0;
+  if (r.status === 'ended' || r.status === 'cancelled') return 0;
   return Math.max(0, r.durationSec - (Date.now() + offset - r.startedAt) / 1000);
 }
 
@@ -3509,6 +3592,7 @@ function onCompeteMessage(m: ServerMsg) {
   if (m.t === 'room' || m.t === 'snapshot') serverOffset = m.serverTime - Date.now();
   switch (m.t) {
     case 'room': {
+      if (m.room.status === 'cancelled') return showCompetitionCancelled();
       const before = mode.room?.status;
       mode.room = mode.seat.campaignCode && mode.board?.final ? { ...m.room, status: 'ended' } : m.room;
       scheduleCampaignBoardFallback(mode, before !== mode.room.status);
@@ -3629,7 +3713,8 @@ async function fetchCampaignBoardFallback(competition: Competition) {
   const path = competitionPath(seat.campaignCode);
   const auth = new URLSearchParams({ room: seat.code, id: seat.playerId, token: seat.token });
   try {
-    const board = await api<BoardMsg>(`${path}/board?${auth}`);
+    const board = await api<BoardMsg & { cancelled?: boolean }>(`${path}/board?${auth}`);
+    if (mode === competition && board.cancelled) return showCompetitionCancelled();
     if (board.final && !competition.room && mode === competition) {
       const info = await api<RoomInfo>(`${path}/info`);
       competition.room ??= info;
@@ -3675,10 +3760,16 @@ function worthDetails(row: BoardRow): string {
   return `<small class="members">${t('cash')} ${moneyExact(cash)} · ${t('equipmentValue').replace('{rate}', pct(data.refundRate))} ${moneyExact(equipment)} · ${t('landPaid')} ${moneyExact(land)}</small>`;
 }
 
-function competitionBrief(room: Pick<RoomInfo, 'mission' | 'durationSec'>): string {
-  if (!room.mission) return t('openFactoryRule');
-  return t('deliveryBrief').replace('{n}', String(room.mission.quantity))
-    .replace('{item}', itemName(room.mission.item)).replace('{min}', String(room.durationSec / 60));
+function tierRangeText(start = 1, max = highestTier): string {
+  return t('tierRange').replace('{start}', String(start)).replace('{max}', String(max));
+}
+
+function competitionBrief(room: Pick<RoomInfo, 'mission' | 'durationSec' | 'startTier' | 'maxTier'>): string {
+  const scoring = room.mission
+    ? t('deliveryBrief').replace('{n}', String(room.mission.quantity))
+      .replace('{item}', itemName(room.mission.item)).replace('{min}', String(room.durationSec / 60))
+    : t('openFactoryRule');
+  return `${scoring} ${tierRangeText(room.startTier, room.maxTier)}`;
 }
 
 function finishTime(row: BoardRow, ended: boolean): string {
@@ -3760,6 +3851,16 @@ function renderCompetePanel() {
     <div class="actions"><button data-act="leave">${t('leave')}</button></div>`);
 }
 
+function showCompetitionCancelled() {
+  if (mode.kind !== 'compete') return;
+  const seat = loadSeat();
+  if (seat?.code === mode.seat.code && seat.playerId === mode.seat.playerId) saveSeat(null);
+  leaveCompete();
+  gameShown = false;
+  openOverlay(`<header class="modal-head"><h1>${t('compCancelled')}</h1></header>
+    <p>${t('compCancelledPlayer')}</p><div class="actions"><button data-menu="menu" class="primary">${t('backToMenu')}</button></div>`);
+}
+
 function showCompeteResults() {
   if (mode.kind !== 'compete' || mode.shownEnd) return;
   mode.shownEnd = true;
@@ -3814,18 +3915,14 @@ function completeHtml(r: RoomInfo, team: TeamInfo): string {
 
 // ---------- competition: menu forms ----------
 
-function competitionSection(): string {
+function showJoinGame() {
   const seat = loadSeat();
-  const host = loadHost();
   const params = new URLSearchParams(location.search);
-  const prefill = normaliseCompetitionCode(params.get('join') ?? '') || '';
+  const prefill = normaliseCompetitionCode(params.get('join') ?? '');
   const teamPrefill = normaliseTeamCode(params.get('team') ?? '');
-  const sizeOpts = Array.from({ length: MAX_TEAM_SIZE }, (_, i) => i + 1)
-    .map((n) => `<option value="${n}" ${n === 3 ? 'selected' : ''}>${n === 1 ? t('soloOption') : t('teamSizeOption').replace('{n}', String(n))}</option>`).join('');
-  return `<section class="comp-card"><h2>${t('competition')}</h2><p class="muted">${t('compIntro')}</p>
+  openOverlay(`<header class="modal-head"><h1>${t('joinComp')}</h1><button data-menu="menu">${t('backToMenu')}</button></header>
     <div class="comp-grid">
       <form data-form="join" autocomplete="off">
-        <h3>${t('joinComp')}</h3>
         <label class="join-field">${t('competitionCode')}<input name="code" minlength="${CODE_LENGTH}" maxlength="${CAMP_CODE_LENGTH}" value="${esc(prefill)}" autocapitalize="characters" spellcheck="false" required></label>
         <label class="join-field">${t('yourName')}<input name="name" maxlength="24" value="${esc(seat?.name ?? '')}" required></label>
         <label class="join-field">${t('teamCodeOptional')}<input name="team" maxlength="4" value="${esc(teamPrefill)}" autocapitalize="characters" spellcheck="false"></label>
@@ -3834,15 +3931,24 @@ function competitionSection(): string {
           ${seat ? `<button type="button" data-menu="rejoin">${t('rejoin')} ${esc(seat.campaignCode ?? seat.code)}</button>` : ''}</div>
         <p class="form-error" data-error></p>
       </form>
-      <div class="host-entry">
-        ${host ? `<button type="button" data-menu="dashboard">${t('openDashboard')} ${esc(host.code)}</button>` : ''}
-        <details class="host-setup"><summary>${t('hostComp')}</summary>
+    </div>`);
+  overlayKind = 'confirmNew';
+  void previewRoom(overlayEl.querySelector<HTMLFormElement>('form[data-form="join"]')!);
+}
+
+function showHostSetup(previous?: RoomInfo) {
+  closeHost();
+  const sizeOpts = Array.from({ length: MAX_TEAM_SIZE }, (_, i) => i + 1)
+    .map((n) => `<option value="${n}" ${n === 3 ? 'selected' : ''}>${n === 1 ? t('soloOption') : t('teamSizeOption').replace('{n}', String(n))}</option>`).join('');
+  openOverlay(`<header class="modal-head"><h1>${t('hostComp')}</h1><button data-menu="menu">${t('backToMenu')}</button></header>
+    ${previous ? `<p class="muted">${t('replacementSetup')}</p>` : ''}
+    <div class="comp-grid">
         <form data-form="host" autocomplete="off">
-        <input name="title" placeholder="${t('compTitle')}" maxlength="60">
+        <label class="join-field">${t('compTitle')} <input name="title" maxlength="60"></label>
         <label class="inline-label">${t('eventSize')} <select name="eventSize"><option value="classroom">${t('classroom')}</option><option value="campaign">${t('campaign')}</option></select></label>
         <label class="inline-label">${t('scoringMode')} <select name="scoring"><option value="open">${t('openFactory')}</option><option value="delivery">${t('deliveryMission')}</option></select></label>
         <fieldset class="mission-fields" data-mission-fields disabled hidden>
-          <label class="inline-label">${t('deliveryItem')} <select name="deliveryItem">${deliveryItems().map(id => `<option value="${id}" ${id === 'steel_sheet' ? 'selected' : ''}>${esc(itemName(id))}</option>`).join('')}</select></label>
+          <label class="inline-label">${t('deliveryItem')} <select name="deliveryItem" required>${deliveryItems().map(id => `<option value="${id}" ${id === 'steel_sheet' ? 'selected' : ''}>${esc(itemName(id))}</option>`).join('')}</select></label>
           <label class="inline-label">${t('deliveryQuantity')} <input name="deliveryQuantity" type="number" min="1" step="1" value="100" required></label>
           <p class="muted small">${t('deliveryRanking')}</p>
         </fieldset>
@@ -3863,8 +3969,12 @@ function competitionSection(): string {
         </div>
         <label class="inline-label">${t('startTier')} <select name="startTier">${data.startTiers.map((x) => `<option value="${x.tier}">${esc(tierName(x.tier))}</option>`).join('')}</select></label>
         <p class="muted small">${t('startTierInfo')}</p>
+        <label class="inline-label">${t('maxTier')} <select name="maxTier">${data.startTiers.map(({ tier }) => `<option value="${tier}" ${tier === highestTier ? 'selected' : ''}>${esc(tierName(tier))}</option>`).join('')}</select></label>
+        <p class="muted small">${t('maxTierInfo')}</p>
         <label class="inline-label">${t('defectRate')} <select name="defectRate">${DEFECT_RATE_CHOICES.map((r) => `<option value="${r}" ${r === DEFAULT_DEFECT_RATE ? 'selected' : ''}>${pct(r)}</option>`).join('')}</select></label>
         <p class="muted small">${t('defectRateHostInfo')}</p>
+        <label class="inline-label">${t('creditLimit')} <select name="creditLimit">${CREDIT_LIMIT_CHOICES.map((c) => `<option value="${c}" ${c === DEFAULT_CREDIT_LIMIT ? 'selected' : ''}>${c > 0 ? money(c) : t('creditOff')}</option>`).join('')}</select></label>
+        <p class="muted small">${t('creditLimitInfo')}</p>
         <label class="inline-label" hidden>${t('maxPlayers')} <input name="capacity" type="number" min="1" max="${MAX_CAMPAIGN_PLAYERS}" value="${MAX_CAMPAIGN_PLAYERS}" required disabled></label>
         <div class="team-only">
           <label class="inline-label">${t('teamCount')} <input name="teamCount" required type="number" min="2" max="${MAX_TEAMS}" value="10"></label>
@@ -3874,9 +3984,61 @@ function competitionSection(): string {
         </div>
         <div class="actions"><button type="submit" class="primary">${t('createRoom')}</button></div>
         <p class="form-error" data-error></p>
-        </form></details>
-      </div>
-    </div></section>`;
+        </form>
+    </div>`);
+  overlayKind = 'confirmNew';
+  const form = overlayEl.querySelector<HTMLFormElement>('form[data-form="host"]')!;
+  if (previous) {
+    const field = (name: string) => form.elements.namedItem(name) as HTMLInputElement;
+    field('title').value = previous.title;
+    field('duration').value = String(previous.durationSec / 60);
+    field('eventSize').value = isCampaignCode(previous.code) ? 'campaign' : 'classroom';
+    field('teamSize').value = String(previous.teamSize);
+    if (previous.teamCount > 0) field('teamCount').value = String(previous.teamCount);
+    if (previous.capacity !== undefined) field('capacity').value = String(previous.capacity);
+    field('lobbyPick').checked = previous.lobbyPick;
+    field('expansion').checked = previous.expansion;
+    if (previous.expansionLayout) {
+      const { areas, startShare, sizes } = previous.expansionLayout;
+      field('layoutPreset').value = 'custom';
+      field('areas').value = String(areas);
+      field('startPct').value = String(Math.round(startShare * 100));
+      field('sizes').value = sizes;
+    }
+    field('startTier').value = String(previous.startTier);
+    field('maxTier').value = String(previous.maxTier ?? highestTier);
+    field('defectRate').value = String(previous.defectRate);
+    field('creditLimit').value = String(previous.creditLimit ?? 0);
+    if (previous.mission) {
+      field('scoring').value = 'delivery';
+      field('deliveryItem').value = previous.mission.item;
+      field('deliveryQuantity').value = String(previous.mission.quantity);
+    }
+  }
+  updateScoringFields(form);
+  updateTeamFields(form);
+  updateLayoutFields(form);
+  updateTierFields(form);
+}
+
+function updateScoringFields(form: HTMLFormElement) {
+  const fields = form.querySelector<HTMLFieldSetElement>('[data-mission-fields]')!;
+  fields.hidden = (form.elements.namedItem('scoring') as HTMLSelectElement).value !== 'delivery';
+  fields.disabled = fields.hidden;
+  form.querySelector<HTMLElement>('[data-scoring-rule]')!.textContent = t(fields.hidden ? 'openFactoryRule' : 'deliveryCounting');
+}
+
+function updateTierFields(form: HTMLFormElement) {
+  const start = form.elements.namedItem('startTier') as HTMLSelectElement;
+  const max = form.elements.namedItem('maxTier') as HTMLSelectElement;
+  for (const option of Array.from(start.options)) option.disabled = Number(option.value) > Number(max.value);
+  for (const option of Array.from(max.options)) option.disabled = Number(option.value) < Number(start.value);
+
+  const allowed = new Set(deliveryItems(Number(max.value)));
+  const delivery = form.elements.namedItem('deliveryItem') as HTMLSelectElement;
+  const selected = delivery.value;
+  for (const option of Array.from(delivery.options)) option.disabled = !allowed.has(option.value);
+  if (!allowed.has(selected)) delivery.value = '';
 }
 
 function competitionPath(code: string): string {
@@ -3896,10 +4058,16 @@ async function previewRoom(form: HTMLFormElement) {
   join.disabled = true;
   form.querySelector<HTMLElement>('[data-error]')!.textContent = '';
   const campaign = isCampaignCode(code);
+  let cancelled = false;
   if (!campaign && code.length !== CODE_LENGTH) return;
   try {
-    const room = await api<Pick<RoomInfo, 'title' | 'durationSec' | 'mission' | 'teamSize' | 'teamCount' | 'lobbyPick'>>(`${competitionPath(code)}/info`);
+    const room = await api<Pick<RoomInfo, 'title' | 'durationSec' | 'mission' | 'teamSize' | 'teamCount' | 'lobbyPick' | 'startTier' | 'maxTier' | 'status'>>(`${competitionPath(code)}/info`);
     if (!form.isConnected || normaliseCompetitionCode(input.value) !== code) return;
+    if (room.status === 'cancelled') {
+      cancelled = true;
+      formError(form, new Error('This competition was cancelled.'));
+      return;
+    }
     preview.innerHTML = `<strong>${esc(room.title)}</strong><p>${esc(competitionBrief(room))}</p>
       ${room.mission ? `<p class="muted small">${t('deliveryCounting')}</p>` : ''}`;
     teamField.hidden = campaign && (room.teamSize === 1 || !room.lobbyPick);
@@ -3909,7 +4077,7 @@ async function previewRoom(form: HTMLFormElement) {
   } catch (e) {
     if (form.isConnected && normaliseCompetitionCode(input.value) === code) formError(form, e);
   } finally {
-    if (form.isConnected && normaliseCompetitionCode(input.value) === code) join.disabled = false;
+    if (form.isConnected && normaliseCompetitionCode(input.value) === code) join.disabled = cancelled;
   }
 }
 
@@ -3971,8 +4139,10 @@ async function submitHost(form: HTMLFormElement) {
       lobbyPick: campaign || fd.get('lobbyPick') === 'on',
       expansion: fd.get('expansion') === 'on',
       startTier: Number(fd.get('startTier') ?? 1),
+      maxTier: Number(fd.get('maxTier') ?? highestTier),
       expansionLayout: formLayout(form),
       defectRate: Number(fd.get('defectRate') ?? DEFAULT_DEFECT_RATE),
+      creditLimit: Number(fd.get('creditLimit') ?? DEFAULT_CREDIT_LIMIT),
     });
     const seat: HostSeat = { code: r.code, hostKey: r.hostKey, title };
     saveHost(seat);
@@ -3983,6 +4153,66 @@ async function submitHost(form: HTMLFormElement) {
 }
 
 // ---------- competition: host dashboard ----------
+
+function showCancelConfirmation(seat: HostSeat, room: RoomInfo, onCancelled: (room: RoomInfo) => void) {
+  if (document.querySelector('.cancel-competition-dialog[open]')) return;
+  let askForCode = room.status === 'running';
+  let pending = false;
+  const dialog = document.createElement('dialog');
+  dialog.className = 'modal cancel-competition-dialog';
+  dialog.setAttribute('aria-labelledby', 'cancel-competition-title');
+  dialog.setAttribute('aria-describedby', 'cancel-competition-warning');
+  dialog.innerHTML = `
+    <h1 id="cancel-competition-title">${t('cancelComp')}</h1>
+    <p id="cancel-competition-warning" data-warning></p>
+    <form>
+      <label data-code-field>${esc(t('cancelCodePrompt').replace('{code}', seat.code))}
+        <input name="confirmation" autocomplete="off" autocapitalize="characters" spellcheck="false">
+      </label>
+      <p class="form-error" data-error role="alert"></p>
+      <div class="actions"><button type="button" autofocus>${t('keepComp')}</button>
+        <button type="submit" class="danger">${t('confirmCancelComp')}</button></div>
+    </form>`;
+  const form = dialog.querySelector('form')!;
+  const field = form.querySelector('input')!;
+  const keep = form.querySelector<HTMLButtonElement>('button[type="button"]')!;
+  const submit = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+  const sync = () => {
+    dialog.querySelector<HTMLElement>('[data-warning]')!.textContent = t(askForCode ? 'cancelRunningWarning' : 'cancelLobbyWarning');
+    field.closest('label')!.hidden = !askForCode;
+    field.disabled = !askForCode || pending;
+    keep.disabled = pending;
+    submit.disabled = pending || (askForCode && field.value.trim().toUpperCase() !== seat.code);
+  };
+  field.addEventListener('input', sync);
+  keep.onclick = () => dialog.close();
+  dialog.oncancel = (event) => { if (pending) event.preventDefault(); };
+  dialog.onclose = () => dialog.remove();
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    const confirmation = askForCode ? field.value.trim().toUpperCase() : true;
+    pending = true;
+    sync();
+    try {
+      const auth = new URLSearchParams({ key: seat.hostKey });
+      const result = await api<{ room: RoomInfo }>(`${competitionPath(seat.code)}/cancel?${auth}`, { confirmation });
+      forgetHost(seat);
+      dialog.close();
+      onCancelled(result.room);
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Enter the competition code to confirm cancellation.') askForCode = true;
+      formError(form, error);
+    } finally {
+      pending = false;
+      sync();
+      if (dialog.open && askForCode) field.focus();
+    }
+  };
+  sync();
+  document.body.append(dialog);
+  dialog.showModal();
+}
 
 let hostView: { seat: HostSeat; net: Net; room: RoomInfo | null; board: BoardMsg | null; note: string } | null = null;
 let endArmed = 0;
@@ -3999,6 +4229,8 @@ function openHost(seat: HostSeat) {
     openOverlay('<section data-campaign-dashboard></section>', true);
     openCampaignDashboard(overlayEl.querySelector<HTMLElement>('[data-campaign-dashboard]')!, seat, {
       esc, boardTable, competitionBrief, teamName, timeLeft: (room, offset) => clock(roomTimeLeft(room, offset)),
+      cancel: (room, refresh) => showCancelConfirmation(seat, room, refresh),
+      replace: showHostSetup,
     });
     return;
   }
@@ -4010,6 +4242,7 @@ function openHost(seat: HostSeat) {
       if (hostView.room && hostView.room.status !== m.room.status) hostView.note = '';
       // A force-start question goes stale once the teams change.
       else if (startArmed && Date.now() - startArmed > 3000) { hostView.note = ''; startArmed = 0; }
+      if (m.room.status === 'cancelled') forgetHost(seat);
       hostView.room = m.room;
     }
     if (m.t === 'board') hostView.board = m;
@@ -4034,7 +4267,8 @@ function renderHost() {
   if (!hostView) return;
   const { seat, room: r, board: b } = hostView;
   const joinUrl = `${location.origin}${location.pathname}?join=${seat.code}`;
-  const status = !r ? '…' : r.status === 'lobby' ? t('statusLobby') : r.status === 'running' ? t('statusRunning') : t('statusEnded');
+  const status = !r ? '…' : r.status === 'lobby' ? t('statusLobby') : r.status === 'running' ? t('statusRunning')
+    : r.status === 'cancelled' ? t('compCancelled') : t('statusEnded');
   const conn = hostView.net.status === 'open' ? '' : `<p class="warn">${t(hostView.net.status === 'failed' ? 'connFailed' : 'reconnecting')}</p>`;
   const players = r?.players ?? [];
   const chips = players.length
@@ -4046,33 +4280,36 @@ function renderHost() {
     ? `<button data-menu="host-start" class="primary big" ${players.length ? '' : 'disabled'}>${t(notReadyTeams(r).length ? 'forceStart' : 'startComp')}</button>
        ${teamMode ? `<button data-menu="host-balance" ${unassigned ? '' : 'disabled'}>${t('autoBalance')} (${unassigned})</button>` : ''}`
     : r.status === 'running' ? `<button data-menu="host-end" class="danger">${t('endComp')}</button>` : '';
-  const csv = r && r.status !== 'lobby'
+  const cancel = r?.status === 'lobby' || r?.status === 'running'
+    ? `<button data-menu="host-cancel">${t('cancelComp')}</button>` : '';
+  const replacement = r?.status === 'cancelled'
+    ? `<button data-menu="host-replace" class="primary">${t('createReplacement')}</button>` : '';
+  const csv = r?.status === 'running' || r?.status === 'ended'
     ? `<a class="button" href="/api/rooms/${seat.code}/results.csv?key=${encodeURIComponent(seat.hostKey)}" download="results-${seat.code}.csv">${t('downloadCsv')}</a>` : '';
   openOverlay(`
     <header class="modal-head"><div><p class="muted">${t('hostDashboard')}</p><h1>${esc(r?.title ?? seat.title)}</h1></div>
       <button data-menu="host-close">${t('backToMenu')}</button></header>
     ${conn}
     <div class="host-grid">
-      <div class="join-box">
-        <div class="muted">${t('joinAt')}</div>
-        <div class="join-url">${esc(joinUrl.replace(/^https?:\/\//, ''))}</div>
-        <div class="muted">${t('roomCode')}</div>
-        <div class="room-code">${seat.code}</div>
-        <div class="qr">${qrSvg(joinUrl)}</div>
-      </div>
+      ${r && r.status !== 'cancelled' ? `<div class="join-box">
+        <div class="muted">${t('roomCode')}</div><div class="room-code">${esc(seat.code)}</div>
+        <div class="join-url">${esc(joinUrl.replace(/^https?:\/\//, ''))}</div><div class="qr">${qrSvg(joinUrl)}</div>
+      </div>` : ''}
       <div class="host-status">
         <div class="muted">${status}</div>
         ${r ? `<p class="brief">${esc(competitionBrief(r))}</p>` : ''}
         ${r?.mission ? `<p class="muted small">${t('deliveryCounting')} ${t('deliveryRanking')}</p>` : ''}
         <div class="host-timer" id="host-timer">${r ? clock(roomTimeLeft(r)) : '…'}</div>
-        <div class="muted">${t('players')}: ${r?.playerCount ?? 0}${teamMode ? ` · ${t('teamsInfo').replace('{c}', String(r!.teamCount)).replace('{n}', String(r!.teamSize))} · ${t(r!.lobbyPick ? 'pickOn' : 'pickOff')}` : ''} · ${t(r?.expansion ? 'expansionOn' : 'expansionOff')}${r?.expansion && r.expansionLayout ? ` (${t('areasPerFloor').replace('{n}', String(r.expansionLayout.areas))})` : ''} · ${esc(tierName(r?.startTier ?? 1))} · ${r?.defectRate ? t('defectRateIs').replace('{p}', pct(r.defectRate)) : t('defectsOff')}</div>
-        <div class="actions">${buttons}${csv}</div>
+        <div class="muted">${t('players')}: ${r?.playerCount ?? 0}${teamMode ? ` · ${t('teamsInfo').replace('{c}', String(r!.teamCount)).replace('{n}', String(r!.teamSize))} · ${t(r!.lobbyPick ? 'pickOn' : 'pickOff')}` : ''} · ${t(r?.expansion ? 'expansionOn' : 'expansionOff')}${r?.expansion && r.expansionLayout ? ` (${t('areasPerFloor').replace('{n}', String(r.expansionLayout.areas))})` : ''} · ${r?.defectRate ? t('defectRateIs').replace('{p}', pct(r.defectRate)) : t('defectsOff')} · ${r?.creditLimit ? t('creditLimitIs').replace('{c}', money(r.creditLimit)) : t('noCredit')}</div>
+        <div class="actions">${buttons}${cancel}${csv}${replacement}</div>
+        ${r?.status === 'cancelled' ? `<p class="muted">${t('compCancelledHost')}</p>` : ''}
+        ${r?.status === 'lobby' ? `<p class="muted small">${t('checkBeforeStart')}</p>` : ''}
         ${hostView.note ? `<p class="warn">${esc(hostView.note)}</p>` : ''}
         ${r?.status === 'lobby' && teamMode ? `<p class="muted small">${t('startBalances')}</p>` : ''}
         ${r?.status === 'running' ? `<p class="muted small">${t(teamMode ? 'lateJoinTeam' : 'lateJoin')}</p>` : ''}
       </div>
     </div>
-    ${r?.status === 'lobby' && teamMode ? hostTeamsHtml(r, joinUrl)
+    ${r?.status === 'cancelled' ? '' : r?.status === 'lobby' && teamMode ? hostTeamsHtml(r, joinUrl)
       : r?.status === 'lobby' || !b ? `<h2>${t('players')}</h2><div class="chips">${chips}</div>`
       : `<h2>${t('leaderboard')}</h2>${boardTable(b.rows, undefined, true, r)}`}`, true);
 }
@@ -4178,7 +4415,10 @@ function frame(now: number) {
   requestAnimationFrame(frame);
 }
 
-window.addEventListener('resize', resize);
+window.addEventListener('resize', () => {
+  resize();
+  fitTileNames();
+});
 window.setInterval(() => {
   if (document.hidden && !pageAway && mode.kind === 'free' && !overlayOpen && speed > 0) {
     advanceFreePlay();
@@ -4208,5 +4448,6 @@ resize();
 applyStaticText();
 renderPalette();
 renderPanels(true);
-showMenu();
+if (new URLSearchParams(location.search).has('join')) showJoinGame();
+else showMenu();
 requestAnimationFrame(frame);

@@ -37,12 +37,13 @@ function room() {
       this.startedAt = start; this.endedAt = end;
     },
     async campaignFreeze(_code, requested) { return requested + this.freezeSkew; },
+    campaignCancel: vi.fn(async function (_, at) { this.cancelledAt = at; }),
     campaignStandings: vi.fn(async () => {}),
     campaignBoard: vi.fn(async function () { return structuredClone(this.rows); }),
   };
 }
 
-async function fixture(teamSize = 2, teamCount = 26, capacity = 52) {
+async function fixture(teamSize = 2, teamCount = 26, capacity = 52, settings = {}) {
   const rooms = new Map();
   const ctx = { storage: storage() };
   const env = { ROOM: {
@@ -57,7 +58,7 @@ async function fixture(teamSize = 2, teamCount = 26, capacity = 52) {
   const code = 'CABCDEF';
   const { hostKey } = await coordinator.init(code, 'Race', 180, {
     teamSize, teamCount, lobbyPick: true, mission: { item: 'steel_sheet', quantity: 5 },
-    expansion: false, startTier: 1, defectRate: 0, layout: {},
+    expansion: false, startTier: 1, defectRate: 0, layout: {}, ...settings,
   }, capacity);
   function call(path, body) {
     return coordinator.fetch(new Request('https://test.example/api/campaigns/' + code + '/' + path,
@@ -76,6 +77,55 @@ const row = (teamNo, finishTick, delivered = 5) => ({
 });
 
 describe('campaign enrollment and standings', () => {
+  it('cancels a lobby and rejects a replay of a previously admitted join', async () => {
+    const c = await fixture();
+    const request = crypto.randomUUID();
+    const first = await (await c.join('A', 'T1', request)).json();
+    expect((await c.call('cancel', { confirmation: true })).status).toBe(403);
+    expect((await c.host('cancel', {})).status).toBe(409);
+    expect((await (await c.host('cancel', { confirmation: true })).json()).room.status).toBe('cancelled');
+    expect(c.rooms.get(first.roomCode).campaignCancel).toHaveBeenCalledOnce();
+    expect((await c.join('A', 'T1', request)).status).toBe(409);
+    expect((await c.host('start', {})).status).toBe(409);
+  });
+
+  it('requires the exact code after Start and retries only unacknowledged rooms after reload', async () => {
+    const c = await fixture(2, 26, 52, { startTier: 2, maxTier: 2 });
+    const first = await (await c.join('A', 'T1')).json();
+    const second = await (await c.join('B', 'T26')).json();
+    const stopped = c.rooms.get(first.roomCode);
+    const pending = c.rooms.get(second.roomCode);
+    expect((await c.host('start', {})).status).toBe(200);
+    expect((await c.host('cancel', { confirmation: true })).status).toBe(409);
+    expect((await c.host('cancel', { confirmation: 'CWRONG1' })).status).toBe(409);
+    expect(stopped.campaignCancel).not.toHaveBeenCalled();
+    pending.campaignCancel.mockRejectedValueOnce(new Error('temporary room error'));
+    const cancel = await c.host('cancel', { confirmation: 'CABCDEF' });
+    expect(await cancel.json()).toMatchObject({ room: { status: 'cancelled', capacity: 52, startTier: 2, maxTier: 2, cancellationPending: true } });
+    expect(await (await c.host('board')).json()).toMatchObject({ rows: [], final: false });
+    const auth = new URLSearchParams({ room: first.roomCode, id: first.playerId, token: first.token });
+    expect(await (await c.call('board?' + auth)).json()).toMatchObject({ rows: [], final: true, cancelled: true });
+    expect((await c.host('results.csv')).status).toBe(409);
+    expect((await c.host('end', {})).status).toBe(409);
+    c.reload();
+    await c.alarm();
+    expect(stopped.campaignCancel).toHaveBeenCalledOnce();
+    expect(pending.campaignCancel).toHaveBeenCalledTimes(2);
+    expect(stopped.cancelledAt).toBe(pending.cancelledAt);
+    expect(await (await c.host('board')).json()).toMatchObject({ room: { status: 'cancelled', cancellationPending: false }, rows: [], final: true });
+    expect(stopped.campaignStandings).not.toHaveBeenCalled();
+    expect(pending.campaignStandings).not.toHaveBeenCalled();
+  });
+
+  it('restores the host tier cap and forwards it to each heat', async () => {
+    const c = await fixture(1, 0, 50, { startTier: 2, maxTier: 2 });
+    c.reload();
+    expect(await (await c.call('info')).json()).toMatchObject({ startTier: 2, maxTier: 2 });
+    await Promise.all(Array.from({ length: 26 }, (_, i) => c.join('Student ' + i)));
+    expect(c.rooms.size).toBe(2);
+    for (const r of c.rooms.values()) expect(r.campaignInit.mock.calls[0][4]).toMatchObject({ startTier: 2, maxTier: 2 });
+  });
+
   it('reserves each seat exactly once when concurrent requests fill 500 places', async () => {
     const c = await fixture(4, 125, 500);
     const request = crypto.randomUUID();

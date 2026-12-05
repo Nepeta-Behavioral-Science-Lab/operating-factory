@@ -40,6 +40,20 @@ describe('competition room', () => {
     expect(new RoomCore(meta()).info(true).startTier).toBe(1);
   });
 
+  it('applies the host cap to all factories, including late joiners', () => {
+    const r = new RoomCore(meta({ startTier: 2, maxTier: 2 }));
+    const first = r.join('Amy', T0);
+    r.start(T0);
+    const late = r.join('Bo', T0 + 1000);
+    expect(first.ok && late.ok).toBe(true);
+    expect(r.info(false)).toMatchObject({ startTier: 2, maxTier: 2 });
+    expect(r.states.size).toBe(2);
+    for (const s of r.states.values()) {
+      expect(s.rules).toMatchObject({ startTier: 2, maxTier: 2 });
+      expect(s.researched).toContain('electronics');
+    }
+  });
+
   it('refuses actions before the start and after the end', () => {
     const r = new RoomCore(meta());
     const a = r.join('Amy', T0);
@@ -108,7 +122,7 @@ describe('competition room', () => {
     const a = r.join('Amy', T0);
     if (!a.ok) throw new Error();
     r.start(T0);
-    const local = createGame(STARTER_MAP, 7, { openMap: true, defectRate: 0 });
+    const local = createGame(STARTER_MAP, 7, { openMap: true, defectRate: 0, creditLimit: 0 });
     const ticks = [0, 12, 40, 41];
     line.forEach((act, i) => {
       while (local.tick < ticks[i]) step(local, DEFAULT_DATA);

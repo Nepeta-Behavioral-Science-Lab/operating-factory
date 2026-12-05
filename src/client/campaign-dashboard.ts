@@ -1,6 +1,6 @@
 import type { BoardRow, RoomInfo } from '../shared/protocol';
 import { errorText, t } from './i18n';
-import { api, qrSvg, type HostSeat } from './net';
+import { api, forgetHost, qrSvg, type HostSeat } from './net';
 
 interface HostBoard {
   room: RoomInfo;
@@ -18,6 +18,8 @@ interface Display {
   competitionBrief(room: RoomInfo): string;
   teamName(no: number): string;
   timeLeft(room: RoomInfo, offset: number): string;
+  cancel(room: RoomInfo, onCancelled: (room: RoomInfo) => void): void;
+  replace(room: RoomInfo): void;
 }
 
 /** Ten seconds between published samples, plus a five-second delivery allowance. */
@@ -37,14 +39,12 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
   root.innerHTML = `
     <header class="modal-head"><div><p class="muted">${t('hostDashboard')} · ${t('campaign')}</p><h1>${esc(seat.title)}</h1></div>
       <button data-menu="host-close">${t('backToMenu')}</button></header>
-    <div class="host-grid"><div class="join-box">
-      <div class="muted">${t('joinAt')}</div><div class="join-url">${esc(joinUrl.host + joinUrl.pathname + joinUrl.search)}</div>
-      <div class="muted">${t('campaignCode')}</div><div class="room-code">${esc(seat.code)}</div><div class="qr">${qrSvg(joinUrl.href)}</div>
-    </div><div class="host-status"><div data-status></div><div class="actions" data-actions></div>
+    <div class="host-grid"><div class="host-status"><div data-status></div><div class="actions" data-actions></div>
       <p class="warn" role="status" data-feedback></p></div></div>
     <h2 class="board-heading"><span data-list-heading>${t('campaignBoard')}</span><span class="board-freshness" hidden></span></h2>
     <details class="lobby-team-details" hidden><summary>${t('teamsWithPlaces')}</summary><div class="lobby-team-groups"></div></details>
     <label>${t('filterStandings')} <input type="search" data-filter></label><div data-list></div>`;
+  const grid = root.querySelector<HTMLElement>('.host-grid')!;
   const status = root.querySelector<HTMLElement>('[data-status]')!;
   const freshness = root.querySelector<HTMLElement>('.board-freshness')!;
   const actions = root.querySelector<HTMLElement>('[data-actions]')!;
@@ -76,6 +76,8 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
   function renderList() {
     if (!board) return;
     const { rows, room } = board;
+    filter.parentElement!.hidden = room.status === 'cancelled';
+    if (room.status === 'cancelled') { list.innerHTML = ''; return; }
     const query = filter.value.trim().toLocaleLowerCase();
     const matches = (values: string[]) => values.some(label => label.toLocaleLowerCase().includes(query));
     if (room.status === 'lobby' && board.enrollments) {
@@ -124,23 +126,44 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
   function render() {
     if (!board) return;
     const r = board.room;
-    const state = r.status === 'lobby' ? t('statusLobby') : r.status === 'running' ? t('statusRunning') : t('statusEnded');
+    const state = r.status === 'lobby' ? t('statusLobby') : r.status === 'running' ? t('statusRunning')
+      : r.status === 'cancelled' ? t('compCancelled') : t('statusEnded');
+    const invite = grid.querySelector('.join-box');
+    if (r.status === 'cancelled') {
+      invite?.remove();
+      forgetHost(seat);
+    } else if (!invite) {
+      grid.insertAdjacentHTML('afterbegin', `<div class="join-box">
+        <div class="muted">${t('joinAt')}</div><div class="join-url">${esc(joinUrl.host + joinUrl.pathname + joinUrl.search)}</div>
+        <div class="muted">${t('campaignCode')}</div><div class="room-code">${esc(seat.code)}</div><div class="qr">${qrSvg(joinUrl.href)}</div>
+      </div>`);
+    }
     const attendance = renderAttendance(board);
     status.innerHTML = `<p>${state}${r.status === 'lobby' ? '' : ` · ${t('players')} ${r.playerCount}`}</p>${attendance}
       <div class="host-timer" data-clock>${display.timeLeft(r, clockOffset)}</div><p class="brief">${esc(display.competitionBrief(r))}</p>
       ${r.mission ? `<p class="muted small">${t('deliveryCounting')} ${t('deliveryRanking')}</p>` : ''}
       ${r.teamSize > 1 ? `<p>${t('teamsInfo').replace('{c}', String(r.teamCount)).replace('{n}', String(r.teamSize))}</p>` : ''}
+      ${r.capacity === undefined ? '' : `<p>${t('campaignPlayerLimit').replace('{n}', String(r.capacity))}</p>`}
+      ${r.status === 'lobby' ? `<p class="muted small">${t('checkBeforeStart')}</p>` : ''}
+      ${r.status === 'cancelled' ? `<p>${t('compCancelledHost')}</p>` : ''}
+      ${r.cancellationPending ? `<p class="warn">${t('cancelPending')}</p>` : ''}
       ${r.teamSize > 1 && r.status === 'lobby' ? `<p class="muted small">${t('campaignTeams').replace('{n}', String(r.teamCount))}</p>` : ''}
       ${r.status === 'ended' && board.final === false ? `<p class="muted small">${t('finalisingBoard')}</p>` : ''}`;
     const command = r.status === 'lobby' ? 'start' : r.status === 'running' ? 'end' : '';
     const buttons = command ? `<button data-command="${command}" class="${command === 'start' ? 'primary big' : 'danger'}"
       ${busy || (command === 'start' && !r.playerCount) ? 'disabled' : ''}>${t(command === 'start' ? 'startComp' : 'endComp')}</button>` : '';
-    const links = r.status === 'lobby' || (r.status === 'ended' && board.final === false) ? '' : `<a class="button" href="${base}/results.csv?${auth}" download="results-${esc(seat.code)}.csv">${t('downloadCsv')}</a>`;
-    if (actionMarkup !== buttons + links) {
-      actionMarkup = buttons + links;
-      actions.innerHTML = actionMarkup;
+    const cancel = command ? `<button data-command="cancel" ${busy ? 'disabled' : ''}>${t('cancelComp')}</button>` : '';
+    const replacement = r.status === 'cancelled'
+      ? `<button data-command="replace" class="primary" ${r.cancellationPending ? 'disabled' : ''}>${t('createReplacement')}</button>` : '';
+    const links = r.status === 'lobby' || r.status === 'cancelled' || (r.status === 'ended' && board.final === false) ? '' : `<a class="button" href="${base}/results.csv?${auth}" download="results-${esc(seat.code)}.csv">${t('downloadCsv')}</a>`;
+    const markup = buttons + cancel + links + replacement;
+    if (actionMarkup !== markup) {
+      actionMarkup = markup;
+      actions.innerHTML = markup;
     }
-    root.querySelector<HTMLElement>('[data-list-heading]')!.textContent = t(r.status === 'lobby' ? 'players' : 'campaignBoard');
+    const heading = root.querySelector<HTMLElement>('[data-list-heading]')!;
+    heading.parentElement!.hidden = r.status === 'cancelled';
+    heading.textContent = t(r.status === 'lobby' ? 'players' : 'campaignBoard');
     renderFreshness();
     renderList();
   }
@@ -166,7 +189,19 @@ export function openCampaignDashboard(root: HTMLElement, seat: HostSeat, display
   filter.addEventListener('input', renderList);
   actions.addEventListener('click', async event => {
     const command = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-command]')?.dataset.command;
-    if (busy || !command) return;
+    if (busy || !command || !board) return;
+    if (command === 'cancel') return display.cancel(board.room, room => {
+      if (!root.isConnected) return;
+      ++request;
+      clearTimeout(pollTimer);
+      board = { room, rows: [], total: 0, final: !room.cancellationPending };
+      render();
+      if (room.cancellationPending) void refresh();
+    });
+    if (command === 'replace') {
+      if (!board.room.cancellationPending) display.replace(board.room);
+      return;
+    }
     if (command === 'end' && Date.now() > endUntil) {
       endUntil = Date.now() + 3000;
       feedback.textContent = t('confirmEnd');

@@ -5,7 +5,12 @@ import { DEFAULT_DATA } from '../engine/data';
 import type { Action } from '../engine/engine';
 import type { ExpansionLayout } from '../engine/expansion';
 
-export type RoomStatus = 'lobby' | 'running' | 'ended';
+export type RoomStatus = 'lobby' | 'running' | 'ended' | 'cancelled';
+
+export function cancellationError(code: string, started: boolean, confirmation: unknown): string | null {
+  if (started) return confirmation === code ? null : 'Enter the competition code to confirm cancellation.';
+  return confirmation === true ? null : 'Confirm cancellation of this competition.';
+}
 
 /** Omitted in open-factory competitions, including rooms created by older hosts. */
 export interface DeliveryMission {
@@ -13,8 +18,8 @@ export interface DeliveryMission {
   quantity: number;
 }
 
-export function deliveryItems(): string[] {
-  return Object.keys(DEFAULT_DATA.items);
+export function deliveryItems(maxTier = Infinity): string[] {
+  return Object.values(DEFAULT_DATA.items).filter((item) => (item.tier ?? 1) <= maxTier).map((item) => item.id);
 }
 
 export function deliveryMissionError(value: unknown): string | null {
@@ -31,6 +36,8 @@ export function deliveryMissionError(value: unknown): string | null {
 export interface RoomInfo {
   campaignCode?: string;
   campaignBoardPush?: boolean;
+  capacity?: number;
+  cancellationPending?: boolean;
   mission?: DeliveryMission;
   code: string;
   title: string;
@@ -51,10 +58,14 @@ export interface RoomInfo {
   expansion: boolean;
   /** Tier every factory starts at (1 to 3). */
   startTier: number;
+  /** Highest unlockable tier. Older rooms allow all available tiers. */
+  maxTier?: number;
   /** How the floors are divided for expansion (only while expansion is on). */
   expansionLayout?: ExpansionLayout;
   /** Share of defective output of every processing machine (0 means quality defects are off). */
   defectRate: number;
+  /** How far below zero cash may go to buy materials (0 means no credit). */
+  creditLimit: number;
   /** Player names; sent to the host only. */
   players?: { id: string; name: string; online: boolean; team: string | null }[];
   /** Teams of a team competition. A team's join code is sent to the host and to that team's members only. */
@@ -153,10 +164,14 @@ export interface CreateRoomRequest {
   expansion?: boolean;
   /** Tier every factory starts at, 1 to 3. Default 1. */
   startTier?: number;
+  /** Highest unlockable tier. Defaults to the map's highest tier. */
+  maxTier?: number;
   /** Number and size of the areas for sale on each floor. Default: the 'standard' preset. */
   expansionLayout?: ExpansionLayout;
   /** Defect rate of every processing machine, one of DEFECT_RATE_CHOICES. Default DEFAULT_DEFECT_RATE. */
   defectRate?: number;
+  /** Credit for materials below zero cash, one of CREDIT_LIMIT_CHOICES. Default DEFAULT_CREDIT_LIMIT. */
+  creditLimit?: number;
 }
 
 export interface CreateRoomResponse {
