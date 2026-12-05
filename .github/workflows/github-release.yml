@@ -1,0 +1,73 @@
+name: Publish GitHub Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Current public version tag (for example v0.1.3)
+        required: true
+  push:
+    branches: [main]
+    paths: ['.github/workflows/github-release.yml']
+
+permissions: {}
+
+concurrency:
+  group: public-github-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: >-
+      github.repository == 'Nepeta-Behavioral-Science-Lab/operating-factory-game' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       startsWith(github.event.head_commit.message, 'Publish release workflow for '))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Read notes for the current public tag
+        shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          tag="$REQUESTED_TAG"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then tag=${COMMIT_MESSAGE#Publish release workflow for }; fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git clone -q --single-branch --branch main "https://github.com/$GITHUB_REPOSITORY.git" public
+          cd public
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          [[ "$(git describe --tags --first-parent --abbrev=0 --match 'v[0-9]*' HEAD)" == "$tag" ]]
+          python3 - "$tag" "$RUNNER_TEMP/notes.md" <<'PYTHON'
+          import re
+          import sys
+          from pathlib import Path
+
+          tag, output = sys.argv[1:]
+          text = Path('CHANGELOG.md').read_text(encoding='utf-8')
+          sections = re.split(r'^## (.+)$', text, flags=re.MULTILINE)
+          if len(sections) < 3 or sections[1] != tag or not sections[2].strip():
+              sys.exit(f'Missing current changelog entry for {tag}')
+          Path(output).write_text(sections[2].strip() + '\n', encoding='utf-8')
+          PYTHON
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+      - name: Publish and verify Latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name' > "$RUNNER_TEMP/release-tags"
+          args=(--repo "$GITHUB_REPOSITORY" --title "Factory Ops $RELEASE_TAG" --notes-file "$RUNNER_TEMP/notes.md" --latest)
+          if grep -Fxq "$RELEASE_TAG" "$RUNNER_TEMP/release-tags"; then
+            gh release edit "$RELEASE_TAG" "${args[@]}" --draft=false --prerelease=false
+          else
+            gh release create "$RELEASE_TAG" "${args[@]}" --verify-tag
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
+            jq -e --arg tag "$RELEASE_TAG" --rawfile notes "$RUNNER_TEMP/notes.md" '
+              .tag_name == $tag and .draft == false and .prerelease == false and
+              ((.body | gsub("\\r\\n"; "\n") | rtrimstr("\n")) == ($notes | rtrimstr("\n")))'
